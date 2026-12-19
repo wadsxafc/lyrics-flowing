@@ -83,3 +83,70 @@ test('updater recovers a damaged own cached package without manual folder cleanu
  assert.equal(f.stats.data,2,'user should never need to clean the cache manually');
  assert.deepEqual(await fs.readFile(f.app.ready.target),pe);assert.equal(f.stats.quit,0);
 });
+
+const later=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};};
+const nextTurn=()=>new Promise(resolve=>setImmediate(resolve));
+
+test('Shell failure retains installer; Explorer action revalidates without execution',async t=>{
+ const f=await setup(t);const shown=[];
+ f.app.open=()=>{f.stats.open++;throw Error('Access denied');};
+ f.app.revealFile=p=>shown.push(p);
+ await f.app.check();const target=f.app.ready.target;
+ assert.equal(await f.app.reveal(),false,'do not expose fallback before a handoff failure');
+ assert.equal(await f.app.install(),false);assert.equal(f.app.state.phase,'shell-error');
+ assert.equal(f.stats.quit,0);assert.equal(f.app.ready.target,target);assert.deepEqual(await fs.readFile(target),pe);
+ assert.deepEqual(await Promise.all([f.app.reveal(),f.app.reveal()]),[true,false]);
+ assert.deepEqual(shown,[target]);assert.equal(f.stats.open,1);assert.equal(f.stats.meta,3);assert.equal(f.stats.data,1);
+ assert.equal(f.stats.marked.at(-1),target);assert.equal(f.app.state.phase,'folder-shown');
+ f.raw.draft=true;
+ assert.equal(await f.app.reveal(),false);assert.deepEqual(shown,[target]);assert.equal(f.app.ready,null);
+ assert.equal(f.stats.quit,0);
+});
+
+test('Shell timeout never retries or quits late, but offers an explicitly verified Explorer location',async t=>{
+ const f=await setup(t);const open=later();
+ f.app.handoffMs=10;
+ f.app.open=()=>{f.stats.open++;return open.promise;};
+ let shown=0;f.app.revealFile=()=>shown++;
+ await f.app.check();
+ assert.deepEqual(await Promise.all([f.app.install(),f.app.install()]),[false,false]);
+ assert.equal(f.app.state.phase,'shell-pending');assert.equal(f.stats.open,1);
+ assert.equal(await f.app.install(),false);
+ assert.equal(await f.app.check(),false,'do not rotate cache while Windows may use the installer');
+ assert.equal(shown,0);assert.equal(await f.app.reveal(),true);assert.equal(shown,1);
+ assert.equal(f.app.state.phase,'shell-pending');
+ open.resolve('');await nextTurn();
+ assert.equal(f.app.state.phase,'shell-late');assert.equal(f.stats.quit,0);
+ assert.equal(await f.app.install(),false,'an acknowledged late request may still be open');
+});
+
+test('late negative acknowledgement enables deliberate retry, with fresh metadata and OS marking',async t=>{
+ const f=await setup(t);const open=later();
+ f.app.handoffMs=10;
+ f.app.open=()=>{f.stats.open++;return f.stats.open===1?open.promise:'';};
+ await f.app.check();assert.equal(await f.app.install(),false);
+ open.reject(Error('shell rejected'));await nextTurn();
+ assert.equal(f.app.state.phase,'shell-error');assert.equal(f.stats.quit,0);
+ assert.equal(await f.app.install(),true);
+ assert.equal(f.stats.open,2);assert.equal(f.stats.meta,3);assert.equal(f.stats.quit,1);
+ assert.equal(f.stats.marked.length,3);
+});
+
+test('nonempty, null and undefined results are not confirmed handoffs; changed metadata or mark failure cannot reveal',async t=>{
+ for(const response of ['No file',null,undefined]){
+  const f=await setup(t);let shown=0;
+  f.app.open=()=>{f.stats.open++;return response;};f.app.revealFile=()=>shown++;
+  await f.app.check();assert.equal(await f.app.install(),false);assert.equal(f.stats.quit,0);
+  if(response===null)f.raw.assets[0].digest='sha256:'+'c'.repeat(64);
+  else f.app.mark=async()=>{throw Error('mark denied');};
+  assert.equal(await f.app.reveal(),false);assert.equal(shown,0);assert.equal(f.stats.open,1);
+ }
+});
+
+test('disposing during a pending native open never schedules app exit',async t=>{
+ const f=await setup(t);const opened=later(),open=later();
+ f.app.open=()=>{opened.resolve();return open.promise;};
+ await f.app.check();const installing=f.app.install();
+ await opened.promise;f.app.stop();open.resolve('');
+ assert.equal(await installing,false);assert.equal(f.stats.quit,0);
+});

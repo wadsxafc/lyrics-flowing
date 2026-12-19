@@ -147,9 +147,9 @@ function managedInstall(platform, arch, packaged, exe, local, commit, expected, 
 }
 
 class Updater extends EventEmitter {
-  constructor({current, installed, get, cache, mark=internetMark, open, quit, now=Date.now, enabled=true,lastChecked=0, save=()=>{}}) {
-    super();Object.assign(this,{current,installed,get,cache,mark,open,quit,now,enabled,lastChecked,save});
-    this.state={phase:'idle',latest:'',percent:0};this.job=null;this.ready=null;this.ctrl=null;this.installing=false;
+  constructor({current, installed, get, cache, mark=internetMark, open, reveal, quit, handoffMs=18000, now=Date.now, enabled=true,lastChecked=0, save=()=>{}}) {
+    super();Object.assign(this,{current,installed,get,cache,mark,open,revealFile:reveal,quit,handoffMs,now,enabled,lastChecked,save});
+    this.state={phase:'idle',latest:'',percent:0};this.job=null;this.ready=null;this.ctrl=null;this.installing=false;this.handoff=null;this.stopped=false;
   }
   stateTo(phase,fields={}){this.state={...this.state,phase,error:'',...fields};this.emit('state',this.state);}
   async prune(keep) {
@@ -157,23 +157,23 @@ class Updater extends EventEmitter {
       if(entry.dir!==keep) await discard(this.cache,entry,plainDir).catch(()=>{});
   }
   async startup(){
-    if(!this.installed||!this.enabled||this.job||this.installing)return;
+    if(!this.installed||!this.enabled||this.job||this.installing||this.handoff||this.stopped)return;
     if(!this.lastChecked||this.lastChecked>this.now()||this.now()-this.lastChecked>=INTERVAL)return this.tick();
     try {
       const entries=(await listOwned(this.cache, plainDir)).sort((a,b)=>compare(b.release.version,a.release.version));
       const recent=entries.find(x=>compare(x.release.version,this.current)>0);
       if(recent){
         const file=path.join(recent.dir,recent.release.name);await verify(file,recent.release);
-        if(this.job||this.installing||!this.enabled)return;
+        if(this.job||this.installing||this.handoff||this.stopped||!this.enabled)return;
         this.ready={release:recent.release,target:file};this.stateTo('ready',{latest:recent.release.version,cached:true,percent:100});
-      }else if(!this.job&&!this.installing) await this.prune(null);
+      }else if(!this.job&&!this.installing&&!this.handoff&&!this.stopped) await this.prune(null);
     }catch{ /* partial or invalid cached downloads never become installable; manual check can retry. */ }
   }
   tick(){if(this.installed && this.enabled && (!this.lastChecked || this.now()-this.lastChecked>=INTERVAL || this.lastChecked>this.now())) return this.check({auto:true});}
   setEnabled(enable){this.enabled=!!enable;if(!this.enabled&&this.autoRunning)this.ctrl?.abort();this.save(this.enabled,this.lastChecked);this.emit('state',this.state);}
-  stop(){this.ctrl?.abort();}
+  stop(){this.stopped=true;this.ctrl?.abort();}
   check({auto=false}={}) {
-    if(!this.installed || this.installing || (auto && !this.enabled)) return Promise.resolve(false);
+    if(!this.installed || this.installing || this.handoff || this.stopped || (auto && !this.enabled)) return Promise.resolve(false);
     if(this.job)return this.job;
     this.ctrl=new AbortController(); const cancel=this.ctrl.signal; this.autoRunning=auto;
     this.job=(async()=>{
@@ -188,18 +188,58 @@ class Updater extends EventEmitter {
       .finally(()=>{this.job=null;this.autoRunning=false;this.ctrl=null;this.emit('state',this.state);});
     this.ready=null;this.lastChecked=this.now();this.save(this.enabled,this.lastChecked);this.stateTo('checking');return this.job;
   }
-  async install() {
-    if(this.installing || this.job || !this.installed || !this.ready) return false;
-    this.installing=true;const {release,target}=this.ready;
+  get canInstall(){return this.installed&&!this.installing&&!this.handoff&&!this.stopped&&!this.job&&!!this.ready;}
+  get canReveal(){return this.installed&&!this.installing&&!this.stopped&&!this.job&&!!this.ready&&
+    ['shell-error','shell-pending','shell-late','folder-shown'].includes(this.state.phase);}
+  async revalidate({release,target}) {
+    // A withdrawn/replaced asset is neither opened nor selected in Explorer.
+    const fresh=await metadata(this.get,this.current,AbortSignal.timeout(15000));
+    if(!fresh.update||fresh.hash!==release.hash||fresh.size!==release.size||fresh.url!==release.url) fail('官方发布已变更，请重新检查。');
+    await plainDir(this.cache);await plainDir(path.dirname(target));await verify(target,release);
+    await this.mark(target,release);
+  }
+  async reveal() {
+    if(!this.canReveal)return false;
+    this.installing=true;const ready=this.ready;
+    try {await this.revalidate(ready);}
+    catch(e){this.ready=null;if(!this.stopped)this.stateTo('error',{error:message(e)});return false;}
+    finally {this.installing=false;}
+    if(this.stopped)return false;
     try {
-      // Recheck official release immediately before launching; a withdrawn/replaced asset is not launched.
-      const fresh=await metadata(this.get,this.current,AbortSignal.timeout(15000));
-      if(!fresh.update||fresh.hash!==release.hash||fresh.size!==release.size||fresh.url!==release.url) fail('官方发布已变更，请重新检查。');
-      await plainDir(this.cache);await plainDir(path.dirname(target));await verify(target,release);
-      await this.mark(target,release);this.stateTo('launching');
-      const error=await this.open(target);if(error) fail('Windows 未打开安装器；当前版本仍可使用。');
-      this.quit();return true;
-    } catch(e){this.ready=null;this.stateTo('error',{error:message(e)});return false;} finally{this.installing=false;}
+      this.revealFile(ready.target);
+      // Do not replace a live launch warning with a less specific status.
+      if(!this.handoff)this.stateTo('folder-shown');
+      return true;
+    } catch {
+      if(!this.handoff)this.stateTo('shell-error');
+      return false;
+    }
+  }
+  async install() {
+    if(!this.canInstall)return false;
+    this.installing=true;const ready=this.ready;
+    try {
+      try {await this.revalidate(ready);}
+      catch(e){this.ready=null;if(!this.stopped)this.stateTo('error',{error:message(e)});return false;}
+      if(this.stopped)return false;
+      const attempt={};this.handoff=attempt;
+      this.stateTo('launching');
+      let timer;
+      const settled=Promise.resolve().then(()=>this.stopped?undefined:this.open(ready.target)).then(value=>value==='',()=>false);
+      const result=await Promise.race([settled,new Promise(resolve=>{timer=setTimeout(()=>resolve(null),this.handoffMs);})]);
+      clearTimeout(timer);
+      if(this.stopped)return false;
+      if(result===true){this.quit();return true;}
+      if(result===false){this.handoff=null;this.stateTo('shell-error');return false;}
+      this.stateTo('shell-pending');
+      void settled.then(acknowledged=>{
+        if(this.stopped||this.handoff!==attempt)return;
+        if(!acknowledged)this.handoff=null;
+        // Expiry is one-way: a late positive response never closes the running app.
+        if(this.ready)this.stateTo(acknowledged?'shell-late':'shell-error');
+      });
+      return false;
+    } finally{this.installing=false;this.emit('state',this.state);}
   }
 }
 function message(e) {

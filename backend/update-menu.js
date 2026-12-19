@@ -47,7 +47,7 @@ function attachUpdater({electron,refresh,notify,quit,prefs,save,disabledForRun=f
   const id=readIdentity(exe);
   const installed=!disabledForRun&&managedInstall(process.platform,process.arch,app.isPackaged,exe,local,id.commit,id.expected,id.marker);
   const updater=new Updater({current,installed,get:installed?chromeGet(net,session.fromPartition('floating-lyrics-official-updates',{cache:false})):undefined,
-    cache:local?path.join(local,'FloatingLyrics-UpdateCache'):null,open:p=>shell.openPath(p),quit,enabled:prefs.enabled,lastChecked:prefs.lastChecked,save});
+    cache:local?path.join(local,'FloatingLyrics-UpdateCache'):null,open:p=>shell.openPath(p),reveal:p=>shell.showItemInFolder(p),quit,enabled:prefs.enabled,lastChecked:prefs.lastChecked,save});
   const timers=[];let notice='',asking=false;
   updater.on('state',s=>{refresh();if(s.phase==='ready'&&s.latest!==notice){notice=s.latest;notify(s.latest);}});
   if(installed){
@@ -56,7 +56,7 @@ function attachUpdater({electron,refresh,notify,quit,prefs,save,disabledForRun=f
     for(const t of timers)t.unref?.();
   }
   async function restart() {
-    if(asking||updater.installing||!updater.ready) return; asking=true;
+    if(asking||!updater.canInstall) return; asking=true;
     try {
       const {version,size}=updater.ready.release;
       const r=await dialog.showMessageBox({type:'info',title:'浮词更新',message:'安装浮词 '+version+'？',
@@ -68,12 +68,17 @@ function attachUpdater({electron,refresh,notify,quit,prefs,save,disabledForRun=f
   return {
     dispose(){for(const t of timers)clearTimeout(t);updater.stop();},
     item(){
-      const s=updater.state;const labels={idle:'尚未检查',checking:'正在检查…',current:'已是最新正式版',ahead:'本机版本更新，不会降级',downloading:'正在下载 '+s.percent+'%',ready:'已下载并校验',error:s.error,launching:'正在打开 Windows 安装器…'};
+      const s=updater.state;const labels={idle:'尚未检查',checking:'正在检查…',current:'已是最新正式版',ahead:'本机版本更新，不会降级',downloading:'正在下载 '+s.percent+'%',ready:'已下载并校验',error:s.error,launching:'正在打开 Windows 安装器…',
+        'shell-error':'Windows 未打开安装包 · 浮词仍在运行',
+        'shell-pending':'Windows 暂未确认打开 · 请先查看系统提示',
+        'shell-late':'Windows 已回应 · 请处理系统提示；如需退出可从托盘操作',
+        'folder-shown':'已显示安装包 · 浮词仍在运行'};
       const updates=[];
       if(installed) {
         updates.push({label:labels[s.phase]||'尚未检查',enabled:false});
-        if(s.phase==='ready')updates.push({label:'安装 '+s.latest+' 并重启…',click:()=>void restart()});
-        updates.push({label:'检查并下载更新',enabled:!updater.job&&!updater.installing&&s.phase!=='ready',click:()=>void updater.check()});
+        if(updater.canInstall)updates.push({label:(s.phase==='ready'?'安装 ':'重试安装 ')+s.latest+' 并重启…',click:()=>void restart()});
+        if(updater.canReveal)updates.push({label:'在文件夹中显示已校验安装包',click:()=>void updater.reveal()});
+        updates.push({label:'检查并下载更新',enabled:!updater.job&&!updater.installing&&!updater.handoff&&s.phase!=='ready',click:()=>void updater.check()});
         updates.push({label:'自动检查并下载',type:'checkbox',checked:updater.enabled,click:i=>updater.setEnabled(i.checked)});
       }else updates.push({label:'非正式安装目录 · 不会自动安装',enabled:false});
       updates.push({label:'复制官方下载页',click:()=>clipboard.writeText(RELEASES)});
