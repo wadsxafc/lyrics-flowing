@@ -123,7 +123,10 @@ Need ((Sha $Setup) -ceq $oldHash -and (Get-Item -LiteralPath $Setup).Length -eq 
 $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'test_upgrade_windows.ps1'),[ref]$null,[ref]$null)
 $isolated=$ast.Find({param($x) $x -is [Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq 'Invoke-WithoutInheritedProfile'},$true)
 Need ($null -ne $isolated) 'Cannot find the committed disposable user runner.'
-. ([ScriptBlock]::Create($isolated.Extent.Text))
+$nativeSource=$isolated.Extent.Text
+Need (([regex]::Matches($nativeSource,'540000')).Count -eq 1) 'Unexpected reusable helper timeout.'
+# Keep the same standard-user logon API; provide a short wait for this small probe.
+. ([ScriptBlock]::Create($nativeSource.Replace('540000','115000')))
 $user='ficishell'+[guid]::NewGuid().ToString('N').Substring(0,8)
 $account=$env:COMPUTERNAME+'\'+$user
 $Stage=Join-Path $env:PUBLIC ('fici-shell-probe-'+[guid]::NewGuid().ToString('N'))
@@ -141,7 +144,10 @@ try {
     & icacls.exe $results /grant ($account+':(OI)(CI)M')|Out-Null
     Need ($LASTEXITCODE -eq 0) 'Could not grant evidence access.'
     $argsForWorker=@('-NoLogo','-NoProfile','-NonInteractive','-File',('"'+$workingScript+'"'),'-Worker','-Stage',('"'+$Stage+'"'))
-    $workerExit=Invoke-WithoutInheritedProfile $pwsh $argsForWorker $Stage $user $password
+    $workerExit=1
+    try {$workerExit=Invoke-WithoutInheritedProfile $pwsh $argsForWorker $Stage $user $password}
+    catch {'Standard-account runner ended before completion: '+$_.Exception.GetType().Name}
+    # The partial phase log must be visible even if the native call never returns.
     'Windows Shell probe: standard-account bootstrap'
     $bootstrap=Join-Path $results 'bootstrap.txt'
     if(Test-Path -LiteralPath $bootstrap){Get-Content -LiteralPath $bootstrap -Tail 30}else{'Absent: bootstrap.txt'}
