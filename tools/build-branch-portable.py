@@ -47,13 +47,14 @@ def main():
 测试进度：保持酷狗主窗口不最小化；在酷狗依次快进、后退、暂停后拖动，再单独最小化浮词并切两首、重新展开。收到有效进度后，浮词应该直接显示当前句；新歌词未就绪时只显示“正在寻找歌词”。
 如果酷狗没有通过 Windows 提供进度且主窗口也最小化了，浮词只能等较慢的检查点，不保证立刻跟上。
 两个入口共用一个独立的体验配置目录：%LOCALAPPDATA%\\FloatingLyrics-Branch-20261219。不会写入原版浮词的用户配置。
-这是用户 fork 的独立预览，不是上游官方版；应用未签名，不含歌曲音频。原项目及许可证见 engine/resources/app。
+这是独立分支的试用构建，不是主线正式版；应用未签名，不含歌曲音频。原项目及许可证见 engine/resources/app。
 '''
         guide=f"版本：{manifest['version']} / {sha[:12]}\n"+guide
         out.writestr(PREFIX+'Read-me.txt',guide.replace('\n','\r\n').encode('utf-8-sig'))
         out.writestr(PREFIX+'build-info.json',json.dumps({
             'upstream':'https://github.com/wadsxafc/lyrics-flowing',
-            'source':'https://github.com/shanec7825/lyrics-flowing',
+            'source':'https://github.com/wadsxafc/lyrics-flowing',
+            'source_ref':'refs/heads/dot/lyrics-iteration-20261219',
             'commit':sha,'version':manifest['version'],'electron':RUNTIME,
             'electron_archive_sha256':DIGEST,'arch':'win32-x64','kind':'independent branch prerelease',
         },indent=2))

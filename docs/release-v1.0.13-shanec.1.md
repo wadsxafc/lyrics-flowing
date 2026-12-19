@@ -1,6 +1,6 @@
 ## 浮词 1.0.13-shanec.1：拖动、切歌和对齐精度
 
-这是 [shanec7825 的独立预览](https://github.com/shanec7825/lyrics-flowing)，基于 [wadsxafc/lyrics-flowing](https://github.com/wadsxafc/lyrics-flowing)（MIT）。不是上游官方版本，没有改动上游或 fork 的 main。
+这是 [wadsxafc/lyrics-flowing](https://github.com/wadsxafc/lyrics-flowing) 上的独立分支预览，保留上游 MIT 许可证及署名。用于试用同步修复，不是主线正式版本。
 
 - **拖进度、切歌、恢复窗口**：收到新时间后直接画目标句；上首歌曲的时长和迟到的歌词不会覆盖新曲。浮词从最小化或托盘恢复时，窗口一次收到当前进度和歌词。
 - **对拍**：取得截图的时间和 OCR 完成的时间分开；浮词会用多次整秒读数的共同范围校准，普通偏差缓慢修，不跳词。补偿主进程到窗口的传输时间；词块先漂入，真正着色仍按歌词时间。支持 LRC/KRC 的正负偏移（例如 [offset:+250]）。

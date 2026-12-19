@@ -175,7 +175,7 @@ powershell -ExecutionPolicy Bypass -File tools\package-app.ps1
 
 ### 1.0.13-shanec.1（独立预览）
 
-- [进度同步和精度修正](docs/release-v1.0.13-shanec.1.md)。这是 shanec7825 fork 的预发布，不是上游官方版本。
+- [进度同步和精度修正](docs/release-v1.0.13-shanec.1.md)。这是独立分支预览，不是主线正式版本。
 
 ### 1.0.12
 
