@@ -1,0 +1,1373 @@
+'use strict';
+
+/**
+ * Playback integration for the KuGou desktop app.
+ *
+ * Data sources:
+ *  1. Windows SMTC (via backend/smtc_bridge.py) — song metadata, artwork, play/pause.
+ *     KuGou currently does not publish a timeline through SMTC.
+ *  2. KuGou's visible bottom player clock (via backend/kugou_ui_ocr.py) —
+ *     PrintWindow captures the main window without activating it, and Windows
+ *     OCR reads its "mm:ss / mm:ss" display. If UIPI denies PrintWindow (a
+ *     low-integrity app reading a medium-integrity KuGou window), it falls back
+ *     to BitBlt from the already-rendered window surface. When the window is
+ *     not minimized, this corrects confirmed seeks and wrong track durations.
+ *  3. KuGou's own KuGou.ini [PlaybackState] checkpoint — LastPlayingSongPos is
+ *     only written about every 30 seconds, and the saved position lags actual
+ *     playback. This remains the fallback when the window-OCR source is not
+ *     available (for example when KuGou is minimized).
+ *
+ * We still keep a local, monotonic timeline from track start / pause / resume
+ * transitions. The checkpoint file is polled every 100ms to adopt a song when
+ * the app starts mid-track, to learn the lag, and to detect only unmistakable,
+ * confirmed large seeks. It never lets normal checkpoint jitter move the clock.
+ *
+ * Nothing here reads audio, modifies KuGou, or requires a KuGou login.
+ */
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { spawn } = require('node:child_process');
+const { EventEmitter } = require('node:events');
+const lyricsApi = require('./lyrics.js');
+
+const TICK_MS = 250;
+const INI_POLL_MS = 100;
+const CHECKPOINT_SEEK_DEVIATION_MS = 12000;
+const CHECKPOINT_SEEK_CONFIRMATIONS = 2;
+const CHECKPOINT_ADOPT_AHEAD_MS = 1000;
+const CHECKPOINT_DEFAULT_LEAD_MS = 3000;
+const CHECKPOINT_LEAD_MAX_MS = 8000;
+// Read from KuGou's visible bottom player clock via backend/kugou_ui_ocr.py.
+// The clock is shown as whole seconds, so centre it and only use it to correct
+// real discontinuities (seeks) or clearly different track durations. Small
+// sub-second rounding differences must never move the smooth local clock.
+const UI_TIME_BIAS_MS = 500;
+const UI_POSITION_TOLERANCE_MS = 2000;
+const UI_CONFIRM_TOLERANCE_MS = 1500;
+const UI_SAMPLE_MAX_AGE_MS = 4000;
+const UI_DURATION_TOLERANCE_MS = 1000;
+const UI_DURATION_SAFETY_MS = 1000;
+// Kugou's window title is an animated marquee, so the title cannot identify the
+// track.  A new SMTC track can briefly coexist with the old window clock; give
+// Kugou's UI a moment to catch up before trusting an OCR sample.
+const UI_TRACK_SETTLE_MS = 3000;
+const MATCH_DURATION_TOLERANCE_MS = 15000;
+const LYRICS_CACHE_VERSION = 4;
+const LYRICS_RETRY_MS = 10000;
+const STOPPED_GRACE_MS = 15000;
+
+function nowMs() {
+  return Date.now();
+}
+
+function clean(value) {
+  return String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
+}
+
+function normalizeKeyPart(value) {
+  return String(value || '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/\s+/g, '')
+    .replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
+function makeSongKey(track) {
+  return [normalizeKeyPart(track.title), normalizeKeyPart(track.artist), normalizeKeyPart(track.album)].join('|');
+}
+
+/**
+ * KuGou's SMTC metadata can be refined a moment after a song starts (most
+ * commonly the featured-artist list). Those refinements must not be treated as
+ * a new song: doing so resets the lyric clock to zero and only the next 30s
+ * checkpoint would bring it back.
+ */
+function isLikelySameTrack(previous, next) {
+  if (!previous || !next) return false;
+  const previousTitle = normalizeKeyPart(previous.title);
+  const nextTitle = normalizeKeyPart(next.title);
+  if (!previousTitle || !nextTitle || previousTitle !== nextTitle) return false;
+  const previousArtist = normalizeKeyPart(previous.artist);
+  const nextArtist = normalizeKeyPart(next.artist);
+  if (!previousArtist || !nextArtist || previousArtist === nextArtist) return true;
+  return previousArtist.includes(nextArtist) || nextArtist.includes(previousArtist);
+}
+
+function splitTitleArtistForDisplay(title, artist) {
+  return lyricsApi.splitTitleArtist(title, artist);
+}
+
+class PlaybackClock {
+  constructor(startAt = nowMs()) {
+    this.playing = false;
+    this.anchorPos = 0;
+    this.anchorAt = startAt;
+    this.durationMs = 0;
+  }
+
+  positionAt(now = nowMs()) {
+    let pos = this.playing ? this.anchorPos + Math.max(0, now - this.anchorAt) : this.anchorPos;
+    if (this.durationMs > 0) pos = Math.min(pos, this.durationMs);
+    return Math.max(0, Math.round(pos));
+  }
+
+  setPlaying(playing, now = nowMs()) {
+    if (this.playing === playing) return;
+    const pos = this.positionAt(now);
+    this.playing = playing;
+    this.anchorPos = pos;
+    this.anchorAt = now;
+  }
+
+  reset(pos = 0, at = nowMs(), playing = false) {
+    this.anchorPos = Math.max(0, Number(pos) || 0);
+    this.anchorAt = at;
+    this.playing = !!playing;
+  }
+
+  sync(pos, at = nowMs(), playing = null) {
+    this.anchorPos = Math.max(0, Number(pos) || 0);
+    this.anchorAt = Number(at) || nowMs();
+    if (playing !== null) this.playing = !!playing;
+  }
+
+  setDuration(durationMs) {
+    const d = Math.max(0, Number(durationMs) || 0);
+    if (d > 0) this.durationMs = d;
+  }
+}
+
+/**
+ * Reconcile KuGou.ini checkpoints with the local playback clock.
+ *
+ * The checkpoint file is sparse (~30s) and its position is consistently behind
+ * the visible KuGou timeline by a few seconds, with a few seconds of jitter.
+ * The local clock is the primary timeline. Checkpoints are used to:
+ *  - adopt an already-playing song when the app starts mid-track;
+ *  - measure that write-delay offset so adoption/seek targets are not behind;
+ *  - detect only large, repeated deviations (a real seek) while leaving normal
+ *    playback completely alone.
+ */
+class IniCheckpointSync {
+  constructor() {
+    this.reset();
+  }
+
+  reset() {
+    this.songKey = null;
+    this.position = null;
+    this.localAt = 0;
+    this.leadMs = 0;
+    this.seekDirection = 0;
+    this.seekConfirmations = 0;
+  }
+
+  observe(songKey, position, localAt, playing = true) {
+    if (this.songKey === songKey && this.position === position) return null;
+
+    if (this.songKey !== songKey || this.position === null) {
+      this.seekDirection = 0;
+      this.seekConfirmations = 0;
+      // If the checkpoint is ahead of the fresh local clock, the app probably
+      // started (or reconnected) while this song was already playing. Adopt it
+      // with the known KuGou checkpoint write-delay compensation. While paused,
+      // that delay is not observable, so avoid jumping ahead of the paused UI.
+      if (position > localAt + CHECKPOINT_ADOPT_AHEAD_MS) {
+        this.leadMs = playing ? CHECKPOINT_DEFAULT_LEAD_MS : 0;
+        const target = position + this.leadMs;
+        this.songKey = songKey;
+        this.position = position;
+        this.localAt = target;
+        return { sync: true, position: target, leadMs: this.leadMs, first: true, adopted: true };
+      }
+      // Normal track start: keep the local timeline running from zero. Remember
+      // how far KuGou's checkpoint trails it for adoption/seek targets.
+      this.leadMs = Math.min(CHECKPOINT_LEAD_MAX_MS, Math.max(0, localAt - position));
+      this.songKey = songKey;
+      this.position = position;
+      this.localAt = localAt;
+      return { sync: false, position: localAt, leadMs: this.leadMs, first: true, adopted: false };
+    }
+
+    // Compare the checkpoint's position (plus the learned save lag) with the
+    // continuously running local clock. Normal KuGou save-lag jitter is a few
+    // seconds and must NOT move the local clock. Only a large difference that
+    // persists across consecutive checkpoints is treated as a real seek.
+    const deviation = position + this.leadMs - localAt;
+    const direction = Math.abs(deviation) >= CHECKPOINT_SEEK_DEVIATION_MS
+      ? Math.sign(deviation)
+      : 0;
+    let sync = false;
+    let target = null;
+
+    if (direction !== 0) {
+      if (direction === this.seekDirection) {
+        this.seekConfirmations += 1;
+      } else {
+        this.seekDirection = direction;
+        this.seekConfirmations = 1;
+      }
+      if (this.seekConfirmations >= CHECKPOINT_SEEK_CONFIRMATIONS) {
+        sync = true;
+        // Add the learned checkpoint delay so a real seek is not left behind.
+        target = Math.max(0, position + this.leadMs);
+      }
+    } else {
+      this.seekDirection = 0;
+      this.seekConfirmations = 0;
+      // Steady playback: trust the continuously advancing local timeline, but
+      // keep refining how late KuGou's saved positions are.
+      const sampleLead = Math.min(CHECKPOINT_LEAD_MAX_MS, Math.max(0, localAt - position));
+      this.leadMs += (sampleLead - this.leadMs) * 0.5;
+    }
+
+    this.songKey = songKey;
+    this.position = position;
+    this.localAt = sync ? target : localAt;
+    if (sync) {
+      this.seekDirection = 0;
+      this.seekConfirmations = 0;
+    }
+    return { sync, position: target, leadMs: this.leadMs, mismatch: deviation, first: false, adopted: false };
+  }
+}
+
+class UiTimeSync {
+  constructor() {
+    this.reset(0);
+  }
+
+  reset(now = 0) {
+    this.candidate = null;
+    this.durationCandidate = null;
+    this.initialCandidate = null;
+    this.trackAdopted = false;
+    this.lastObservedAt = Number(now) || 0;
+  }
+
+  /**
+   * Turn OCR samples from KuGou's own bottom bar into rare clock corrections.
+   * Returns { positionMs, durationMs } only for confirmed changes. positionMs
+   * is the target at "now", not at the (possibly older) capture instant.
+   */
+  observe(sample, context = {}) {
+    if (!sample || !sample.ok || !context) return null;
+    const observedAt = Number(sample.observedAt) || 0;
+    const now = Number(context.now) || 0;
+    if (!observedAt || observedAt <= this.lastObservedAt) return null;
+    if (observedAt > now + 1000) return null;
+    if (now - observedAt > UI_SAMPLE_MAX_AGE_MS) {
+      this.candidate = null;
+      this.initialCandidate = null;
+      this.lastObservedAt = observedAt;
+      return null;
+    }
+    this.lastObservedAt = observedAt;
+
+    const playing = !!context.playing;
+    const currentPosition = Math.max(0, Number(context.clockPosition) || 0);
+    const knownDuration = Math.max(0, Number(context.knownDurationMs) || 0);
+    const uiDuration = Number(sample.durationMs) || 0;
+    const uiAtSample = Math.max(0, Number(sample.positionMs) || 0) + UI_TIME_BIAS_MS;
+    const uiAtNow = uiAtSample + (playing ? Math.max(0, now - observedAt) : 0);
+    const result = {};
+
+    if (uiDuration > 0) {
+      const difference = Math.abs(uiDuration - knownDuration);
+      if (knownDuration > 0 && difference <= UI_DURATION_TOLERANCE_MS) {
+        this.durationCandidate = null;
+      } else if (
+        this.durationCandidate &&
+        Math.abs(uiDuration - this.durationCandidate.durationMs) <= 1000
+      ) {
+        result.durationMs = uiDuration;
+        this.durationCandidate = null;
+      } else {
+        this.durationCandidate = { durationMs: uiDuration };
+      }
+    }
+
+    if (!this.trackAdopted) {
+      // Align once to the live window clock when a track (or the OCR source)
+      // first becomes available.  This removes a persistent sub-2s offset that
+      // the normal "only correct large seeks" rule would otherwise keep.
+      const previous = this.initialCandidate;
+      const expectedNow = previous
+        ? previous.uiAtSample +
+          (previous.playing === playing ? Math.max(0, now - previous.observedAt) : 0)
+        : 0;
+      const consistent =
+        previous &&
+        previous.playing === playing &&
+        Math.abs(uiAtNow - expectedNow) <= UI_CONFIRM_TOLERANCE_MS;
+      if (consistent) {
+        result.positionMs = uiAtNow;
+        this.trackAdopted = true;
+        this.initialCandidate = null;
+      } else {
+        this.initialCandidate = { observedAt, uiAtSample, playing };
+      }
+      this.candidate = null;
+    } else {
+      const drift = uiAtNow - currentPosition;
+      if (Math.abs(drift) > UI_POSITION_TOLERANCE_MS) {
+        const previous = this.candidate;
+        const sameDirection = previous && Math.sign(previous.drift) === Math.sign(drift);
+        const expectedNow = previous
+          ? previous.uiAtSample +
+            (previous.playing && sameDirection ? Math.max(0, now - previous.observedAt) : 0)
+          : 0;
+        const consistent =
+          previous &&
+          sameDirection &&
+          previous.playing === playing &&
+          Math.abs(uiAtNow - expectedNow) <= UI_CONFIRM_TOLERANCE_MS;
+        if (consistent) {
+          result.positionMs = uiAtNow;
+          this.candidate = null;
+        } else {
+          this.candidate = {
+            observedAt,
+            uiAtSample,
+            drift,
+            playing,
+          };
+        }
+      } else {
+        this.candidate = null;
+      }
+    }
+
+    if (result.positionMs === undefined && result.durationMs === undefined) return null;
+    return result;
+  }
+}
+
+class KugouIniReader {
+  constructor(overridePath) {
+    this.overridePath = overridePath || '';
+    this.cachePath = '';
+    this.candidates = this._candidates();
+    this.notifiedMissing = false;
+  }
+
+  _candidates() {
+    const base = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+    const list = [];
+    if (this.overridePath) list.push(this.overridePath);
+    for (const dir of ['KuGou8', 'KuGou', 'KuGou9', 'Kugou8']) {
+      list.push(path.join(base, dir, 'KuGou.ini'));
+    }
+    return Array.from(new Set(list));
+  }
+
+  findPath() {
+    if (this.cachePath) {
+      try {
+        fs.accessSync(this.cachePath, fs.constants.R_OK);
+        return this.cachePath;
+      } catch {
+        this.cachePath = '';
+      }
+    }
+    for (const candidate of this.candidates) {
+      try {
+        if (fs.statSync(candidate).isFile()) {
+          this.cachePath = candidate;
+          return candidate;
+        }
+      } catch { /* next */ }
+    }
+    return '';
+  }
+
+  read() {
+    const p = this.findPath();
+    if (!p) return null;
+    let buf;
+    let stat;
+    try {
+      stat = fs.statSync(p);
+      buf = fs.readFileSync(p);
+    } catch {
+      return null;
+    }
+    // KuGou writes its ini as UTF-16LE (with or without BOM).
+    let text = buf.toString('utf16le');
+    // Detect the rare case where an older KuGou build wrote UTF-8.
+    if (!/\[PlaybackState\]/i.test(text)) {
+      const utf8 = buf.toString('utf8');
+      if (/\[PlaybackState\]/i.test(utf8)) text = utf8;
+    }
+    const sectionMatch = /\[PlaybackState\]([\s\S]*?)(?=\r?\n\[|$)/i.exec(text);
+    if (!sectionMatch) return null;
+    const section = sectionMatch[1];
+    const posMatch = /^LastPlayingSongPos=(-?\d+)\s*$/im.exec(section);
+    const titleMatch = /^LastPlayingTitleName=(.*)$/im.exec(section);
+    return {
+      path: p,
+      position: posMatch ? Number(posMatch[1]) : null,
+      title: titleMatch ? titleMatch[1].trim() : '',
+      mtimeMs: stat.mtimeMs,
+      order: (posMatch && titleMatch ? 1 : 0) + (posMatch ? 1 : 0) + (titleMatch ? 1 : 0),
+    };
+  }
+}
+
+function iniTitleMatchesSong(iniTitle, track) {
+  if (!iniTitle || !track) return false;
+  const iniNorm = normalizeKeyPart(iniTitle);
+  const titleNorm = normalizeKeyPart(track.title);
+  if (!iniNorm || !titleNorm) return false;
+  return iniNorm.includes(titleNorm);
+}
+
+class LyricsDiskCache {
+  constructor(cacheDir) {
+    this.dir = path.join(cacheDir, 'lyrics');
+    this.memory = new Map();
+  }
+
+  _key(track) {
+    return crypto
+      .createHash('sha1')
+      .update(
+        `${normalizeKeyPart(track.title)}|${normalizeKeyPart(track.artist)}|${normalizeKeyPart(track.album)}`
+      )
+      .digest('hex');
+  }
+
+  _path(track) {
+    return path.join(this.dir, `${this._key(track)}.json`);
+  }
+
+  get(track) {
+    const key = this._key(track);
+    if (this.memory.has(key)) return this.memory.get(key);
+    try {
+      const raw = fs.readFileSync(this._path(track), 'utf8');
+      const parsed = JSON.parse(raw);
+      if (!parsed || parsed.version !== LYRICS_CACHE_VERSION || !parsed.result) return null;
+      this.memory.set(key, parsed);
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  set(track, record) {
+    const key = this._key(track);
+    record.version = LYRICS_CACHE_VERSION;
+    record.fetchedAt = record.fetchedAt || nowMs();
+    this.memory.set(key, record);
+    try {
+      fs.mkdirSync(this.dir, { recursive: true });
+      fs.writeFileSync(this._path(track), JSON.stringify(record), 'utf8');
+    } catch { /* a cache miss later is harmless */ }
+  }
+
+  delete(track) {
+    this.memory.delete(this._key(track));
+    try {
+      fs.unlinkSync(this._path(track));
+    } catch { /* ignore */ }
+  }
+}
+
+class PlayerService extends EventEmitter {
+  /**
+   * @param {object} options
+   * @param {string} options.pythonPath
+   * @param {string} options.bridgePath
+   * @param {string} options.cacheDir
+   * @param {string} [options.iniPath]
+   * @param {string} [options.log]
+   */
+  constructor(options = {}) {
+    super();
+    this.options = options;
+    this.pythonPath = options.pythonPath || 'python';
+    this.bridgePath = options.bridgePath;
+    this.log = typeof options.log === 'function' ? options.log : () => {};
+    this.cacheDir = options.cacheDir || path.join(os.tmpdir(), 'kugou-lyric-window');
+    this.cache = new LyricsDiskCache(this.cacheDir);
+    this.stateFile = path.join(this.cacheDir, `bridge-state-${process.pid}.json`);
+    this.uiStateFile = path.join(this.cacheDir, `ui-state-${process.pid}.json`);
+    this.bridgeLogFile = path.join(this.cacheDir, 'bridge.log');
+    this.lastBridgeHash = '';
+    this.lastUiHash = '';
+
+    this.clock = new PlaybackClock();
+    this.iniReader = new KugouIniReader(options.iniPath);
+    this.bridge = null;
+    this.bridgeReady = false;
+    this.bridgeError = '';
+    this.bridgeRestartDelay = 1500;
+    this.bridgeRestartTimer = null;
+
+    this.smct = null;
+    this.rawStatus = 'idle';
+    this.rawNote = '';
+    this.lastBridgeStatus = '';
+    this.missingTitleSince = 0;
+    this.track = null;
+    this.timelineReliable = false;
+    this.stoppedSince = 0;
+
+    this.coverBuffer = null;
+    this.coverMime = '';
+    this.coverVersion = '';
+    this.coverFetchToken = 0;
+    this.highResCoverFor = '';
+    this.smctCoverHash = '';
+
+    this.lyricsView = {
+      songKey: '',
+      status: 'idle',
+      lines: [],
+      source: '',
+      format: '',
+      hasWordTiming: false,
+      message: '',
+    };
+
+    this.currentLyrics = null;
+    this.currentSongInfo = null;
+    this.actualDurationMs = 0;
+    this.durationRetryDone = false;
+    this.fetchToken = 0;
+    this.abortController = null;
+    this.lyricsRetryTimer = null;
+    this.lyricsRetryCount = 0;
+    this.stoppedTimer = null;
+
+    this.iniSync = new IniCheckpointSync();
+    this.uiSync = new UiTimeSync();
+    this.uiEverHadTrack = false;
+    this.uiSettleUntil = 0;
+    this.uiSourceLogged = '';
+    this.uiLastError = '';
+    this.iniTimer = null;
+    this.lastStateSignature = '';
+    this.ticker = null;
+    this.started = false;
+    this.retryingBridge = false;
+  }
+
+  start() {
+    if (this.started) return;
+    this.started = true;
+    this.ticker = setInterval(() => this._tick(), TICK_MS);
+    // KuGou.ini only gets new positions every ~30s, but watching it at 10Hz
+    // makes seek checkpoints (and any future faster KuGou writer) take effect
+    // immediately instead of waiting for the 250ms UI tick.
+    this.iniTimer = setInterval(() => {
+      if (this.started && this.track) this._tryApplyIni();
+    }, INI_POLL_MS);
+    this._spawnBridge();
+  }
+
+  stop() {
+    this.started = false;
+    if (this.ticker) clearInterval(this.ticker);
+    this.ticker = null;
+    if (this.iniTimer) clearInterval(this.iniTimer);
+    this.iniTimer = null;
+    this._stopRetryTimer();
+    if (this.bridgeRestartTimer) clearTimeout(this.bridgeRestartTimer);
+    this.bridgeRestartTimer = null;
+    this._abortFetch();
+    this._killBridge();
+  }
+
+  getCover() {
+    return { buffer: this.coverBuffer, mime: this.coverMime || 'image/jpeg', version: this.coverVersion };
+  }
+
+  getPlayerState(now = nowMs()) {
+    let status = 'idle';
+    if (this.track) {
+      status = this.rawStatus === 'playing' ? 'playing' : 'paused';
+    }
+    return {
+      songKey: this.track ? this.track.songKey : '',
+      title: this.track ? this.track.title : '',
+      artist: this.track ? this.track.artist : '',
+      album: this.track ? this.track.album : '',
+      status,
+      connected: this.bridgeReady,
+      connectionError: this.bridgeReady ? '' : this.bridgeError || '',
+      positionMs: this.track ? this.clock.positionAt(now) : 0,
+      durationMs: this.track ? Math.max(this.clock.durationMs, this.track.knownDurationMs || 0) : 0,
+      coverVersion: this.coverVersion,
+      hasCover: !!this.coverBuffer,
+      note: this.track ? this.rawNote : (this.rawNote || '打开酷狗音乐，播放一首歌'),
+      source: 'kugou',
+    };
+  }
+
+  getLyricsState() {
+    return this.lyricsView;
+  }
+
+  _emitPlayer(force = false) {
+    if (!this.started && !force) return;
+    const now = nowMs();
+    const state = this.getPlayerState(now);
+    // Always emit on ticks: the renderer uses positionMs to keep a smooth clock.
+    this.emit('player', state);
+  }
+
+  _emitLyrics(payload) {
+    this.lyricsView = {
+      songKey: payload.songKey || '',
+      status: payload.status || 'idle',
+      lines: Array.isArray(payload.lines) ? payload.lines : [],
+      source: payload.source || '',
+      format: payload.format || '',
+      hasWordTiming: !!payload.hasWordTiming,
+      message: payload.message || '',
+    };
+    this.emit('lyrics', this.lyricsView);
+  }
+
+  _spawnBridge() {
+    if (!this.started || this.bridge) return;
+    this._killBridge();
+    try {
+      fs.mkdirSync(this.cacheDir, { recursive: true });
+      fs.rmSync(this.stateFile, { force: true });
+      fs.rmSync(this.uiStateFile, { force: true });
+    } catch { /* ignore */ }
+    this.lastBridgeHash = '';
+    this.lastUiHash = '';
+    const args = [
+      '-u',
+      this.bridgePath,
+      '--interval',
+      '0.25',
+      '--state-file',
+      this.stateFile,
+      '--ui-state-file',
+      this.uiStateFile,
+      '--ui-interval',
+      '0.8',
+    ];
+    this.log(`[player] bridge spawn: ${this.pythonPath} ${args.join(' ')}`);
+    let child;
+    let errFd = 'ignore';
+    try {
+      errFd = fs.openSync(this.bridgeLogFile, 'a');
+    } catch { /* ignore */ }
+    try {
+      child = spawn(this.pythonPath, args, {
+        cwd: path.dirname(this.bridgePath),
+        windowsHide: true,
+        // KuGou's bridge is file-based because some sandboxed environments
+        // forbid named pipes. The Python process writes the newest complete
+        // state atomically; the Electron side polls it.
+        stdio: ['ignore', 'ignore', errFd],
+        env: {
+          ...process.env,
+          PYTHONIOENCODING: 'utf-8',
+          PYTHONUTF8: '1',
+          PYTHONUNBUFFERED: '1',
+        },
+      });
+    } catch (err) {
+      this._handleBridgeFailure(err);
+      return;
+    } finally {
+      if (typeof errFd === 'number') {
+        try { fs.closeSync(errFd); } catch { /* ignore */ }
+      }
+    }
+    this.bridge = child;
+    this.bridgeReady = false;
+    this.bridgeError = '';
+
+    child.on('error', (err) => {
+      this.log('[player] bridge spawn failed:', err.message);
+      this._handleBridgeFailure(err);
+    });
+    child.on('exit', (code, signal) => {
+      if (this.bridge === child) {
+        this.bridge = null;
+        this.bridgeReady = false;
+        this.bridgeError = '酷狗播放信息连接已中断';
+        this._emitPlayer();
+        this._scheduleBridgeRestart();
+      }
+      this.log(`[player] bridge exit code=${code} signal=${signal}`);
+    });
+  }
+
+  _pollBridgeState() {
+    if (!this.stateFile) return;
+    let raw;
+    try {
+      raw = fs.readFileSync(this.stateFile, 'utf8');
+    } catch {
+      return;
+    }
+    if (!raw) return;
+    const hash = crypto.createHash('md5').update(raw).digest('hex');
+    if (hash === this.lastBridgeHash) return;
+    let msg;
+    try {
+      msg = JSON.parse(raw);
+    } catch {
+      return; // atomic writes should make this nearly impossible
+    }
+    this.lastBridgeHash = hash;
+    if (msg.type === 'state') {
+      this._onBridgeState(msg);
+    } else if (msg.type === 'error') {
+      this.log('[player] bridge error:', msg.error);
+      this.bridgeError = msg.error || '无法读取酷狗播放状态';
+      this.bridgeReady = false;
+      this._emitPlayer();
+    }
+  }
+
+  _pollUiState() {
+    if (!this.track || this.timelineReliable) return;
+    if (
+      this.smct &&
+      this.smct.sourceAppId &&
+      !/kugou/i.test(String(this.smct.sourceAppId))
+    ) {
+      return;
+    }
+    if (nowMs() < this.uiSettleUntil) return;
+    let raw;
+    try {
+      raw = fs.readFileSync(this.uiStateFile, 'utf8');
+    } catch {
+      return;
+    }
+    if (!raw) return;
+    const hash = crypto.createHash('md5').update(raw).digest('hex');
+    if (hash === this.lastUiHash) return;
+    this.lastUiHash = hash;
+    let sample;
+    try {
+      sample = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (!sample || !sample.ok) {
+      const uiError = sample && sample.error ? String(sample.error) : '';
+      if (uiError && uiError !== this.uiLastError) {
+        this.uiLastError = uiError;
+        this.log('[player] ui clock unavailable:', uiError);
+      }
+      return;
+    }
+    this.uiLastError = '';
+    this._applyUiSample(sample);
+  }
+
+  _applyUiSample(sample) {
+    if (!this.track || this.timelineReliable) return;
+    const sourceSig = String(sample.captureMethod || sample.source || 'ocr');
+    if (this.uiSourceLogged !== sourceSig) {
+      this.uiSourceLogged = sourceSig;
+      this.log(
+        `[player] ui clock source: ${sourceSig} position=${sample.positionMs}ms total=${sample.durationMs}ms`
+      );
+    }
+    const now = nowMs();
+    const previousPosition = this.clock.positionAt(now);
+    const previousDuration = Math.max(
+      Number(this.track.knownDurationMs) || 0,
+      Number(this.clock.durationMs) || 0
+    );
+    const result = this.uiSync.observe(sample, {
+      now,
+      playing: this.rawStatus === 'playing',
+      clockPosition: previousPosition,
+      knownDurationMs: previousDuration,
+    });
+    if (!result) return;
+    if (Number.isFinite(result.durationMs)) {
+      // The UI shows whole seconds. Keep one extra second so a fractional final
+      // second never makes the local clock hit the old/wrong duration first.
+      const targetDuration = Math.max(
+        1000,
+        Number(result.durationMs) + UI_DURATION_SAFETY_MS
+      );
+      this.track.knownDurationMs = targetDuration;
+      this.clock.setDuration(targetDuration);
+      this.actualDurationMs = Number(result.durationMs) || this.actualDurationMs;
+      this.log(`[player] ui event duration ${previousDuration} -> ${targetDuration}ms`);
+    }
+    if (Number.isFinite(result.positionMs)) {
+      this.clock.sync(result.positionMs, now, this.rawStatus === 'playing');
+      this.log(
+        `[player] ui event position ${previousPosition} -> ${Math.round(result.positionMs)}ms`
+      );
+    }
+    this._maybeRecheckMatchForDuration();
+  }
+
+  _maybeRecheckMatchForDuration() {
+    if (!this.track || !this.currentSongInfo || !this.actualDurationMs) return;
+    if (this.durationRetryDone) return;
+    const matchedMs = Number(this.currentSongInfo.durationMs) || 0;
+    if (!matchedMs) return;
+    if (Math.abs(matchedMs - this.actualDurationMs) <= MATCH_DURATION_TOLERANCE_MS) return;
+
+    this.durationRetryDone = true;
+    const track = this.track;
+    this.log(
+      '[player] song duration mismatch',
+      `matched=${matchedMs}ms`,
+      `actual=${this.actualDurationMs}ms`,
+      're-matching'
+    );
+    this.cache.delete(track);
+    this._loadLyricsAndArt(track, { force: true });
+  }
+
+  _handleBridgeFailure(err) {
+    this.retryingBridge = true;
+    this.bridgeReady = false;
+    this.bridgeError = `无法启动酷狗播放信息读取程序：${err.message}`;
+    this.log('[player]', this.bridgeError);
+    this._emitPlayer(true);
+    this._scheduleBridgeRestart();
+  }
+
+  _scheduleBridgeRestart() {
+    if (!this.started || this.bridgeRestartTimer) return;
+    const delay = this.bridgeRestartDelay;
+    this.bridgeRestartDelay = Math.min(15000, Math.round(this.bridgeRestartDelay * 1.7));
+    this.bridgeRestartTimer = setTimeout(() => {
+      this.bridgeRestartTimer = null;
+      this._spawnBridge();
+    }, delay);
+  }
+
+  _killBridge() {
+    const child = this.bridge;
+    this.bridge = null;
+    if (!child) return;
+    try {
+      child.removeAllListeners();
+      child.kill();
+    } catch { /* ignore */ }
+    this.bridgeReady = false;
+  }
+
+  _onBridgeState(msg) {
+    const receivedAt = nowMs();
+    if (this.bridgeRestartDelay > 1500) this.bridgeRestartDelay = 1500; // recovered
+    this.bridgeReady = true;
+    this.bridgeError = '';
+    this.smct = msg;
+    this.rawNote = msg.note || '';
+    this.timelineReliable = Number(msg.durationMs) > 0;
+
+    const title = clean(msg.title);
+    const artist = clean(msg.artist);
+    const album = clean(msg.album);
+    const status = String(msg.status || 'idle');
+
+    if (status === 'idle') {
+      this.missingTitleSince = 0;
+      this._clearTrack();
+      this.rawStatus = 'idle';
+      this._emitPlayer();
+      return;
+    }
+
+    if (!title) {
+      // Windows sometimes exposes a KuGou session with empty metadata for a
+      // poll or two while artwork/title are being populated. Do not throw away
+      // the local clock for that; keep the current lyrics until metadata
+      // returns (or give up after a short grace period).
+      if (this.track) {
+        if (!this.missingTitleSince) this.missingTitleSince = receivedAt;
+        if (receivedAt - this.missingTitleSince <= 6000) {
+          this._applyBridgeStatus(status, receivedAt);
+          this._tryApplyIni();
+          this._emitPlayer();
+          return;
+        }
+      }
+      this.missingTitleSince = 0;
+      this._clearTrack();
+      this.rawStatus = 'idle';
+      this._emitPlayer();
+      return;
+    }
+    this.missingTitleSince = 0;
+
+    if (!this.track || !isLikelySameTrack(this.track, { title, artist, album })) {
+      this._beginTrack({ title, artist, album }, msg, receivedAt);
+    } else if (this.track) {
+      // Metadata can be filled in slightly after the first title appears,
+      // and the featured-artist string can be corrected shortly after that.
+      // Both are the same song, so keep the existing local clock.
+      if (artist && !this.track.artist) this.track.artist = artist;
+      if (album && !this.track.album) this.track.album = album;
+      if (msg.coverBase64 || msg.coverHash) this._applyBridgeCover(msg, receivedAt);
+      if (this.timelineReliable) {
+        if (msg.durationMs > 0) {
+          this.track.knownDurationMs = Math.max(this.track.knownDurationMs || 0, Number(msg.durationMs) || 0);
+          this.clock.setDuration(this.track.knownDurationMs);
+          this.actualDurationMs = Number(msg.durationMs) || this.actualDurationMs;
+        }
+        // Only Kugou's INI checkpoint is authoritative on this platform;
+        // other players that expose a timeline benefit from this path too.
+        const playing = status === 'playing';
+        this.clock.sync(Number(msg.positionMs) || 0, receivedAt, playing);
+      }
+    }
+
+    this._applyBridgeStatus(status, receivedAt);
+    this._tryApplyIni();
+    this._emitPlayer();
+    this._maybeRecheckMatchForDuration();
+  }
+
+  _beginTrack(meta, msg, receivedAt) {
+    this._abortFetch();
+    this._stopRetryTimer();
+    this.stoppedSince = 0;
+    this.stoppedTimer = null;
+    this.uiSettleUntil = this.uiEverHadTrack ? receivedAt + UI_TRACK_SETTLE_MS : 0;
+    this.uiEverHadTrack = true;
+    this.uiSourceLogged = '';
+
+    const track = {
+      title: meta.title,
+      artist: meta.artist,
+      album: meta.album,
+      songKey: makeSongKey(meta),
+      knownDurationMs: Number(msg.durationMs) || 0,
+    };
+    this.track = track;
+    this.rawStatus = msg.status || 'idle';
+    this.timelineReliable = Number(msg.durationMs) > 0;
+    this.currentSongInfo = null;
+    this.actualDurationMs = Number(msg.durationMs) || 0;
+    this.durationRetryDone = false;
+    this.missingTitleSince = 0;
+    this.iniSync.reset();
+    this.uiSync.reset(receivedAt);
+
+    const playing = this.rawStatus === 'playing';
+    this.clock.reset(this.timelineReliable ? Number(msg.positionMs) || 0 : 0, receivedAt, playing);
+    if (track.knownDurationMs) this.clock.setDuration(track.knownDurationMs);
+
+    // Keep the previous artwork on screen until new artwork is known, but
+    // don't show the previous album's cover for a new song with no artwork.
+    if (msg.coverBase64) {
+      this._applyBridgeCover(msg, receivedAt);
+    } else if (!msg.coverHash) {
+      this._clearCover();
+    }
+
+    this.lyricsRetryCount = 0;
+    this._emitLyrics({
+      songKey: track.songKey,
+      status: 'loading',
+      lines: [],
+      message: '正在寻找歌词',
+      source: '',
+      hasWordTiming: false,
+    });
+    this.log(`[player] track: ${meta.artist} - ${meta.title}`);
+
+    // Let the first playback state render immediately, then fetch lyrics.
+    const token = this.fetchToken;
+    setImmediate(() => {
+      if (!this.track || this.track.songKey !== track.songKey || this.fetchToken !== token) return;
+      this._loadLyricsAndArt(track);
+    });
+  }
+
+  _applyBridgeCover(msg, at) {
+    const hash = String(msg.coverHash || '');
+    if (!hash) {
+      this._clearCover();
+      return;
+    }
+    this.smctCoverHash = hash;
+    if (!msg.coverBase64) return;
+    // A high-resolution cover for this same track already replaced the small
+    // SMTC thumbnail; don't downgrade it after a bridge reconnect.
+    if (this.highResCoverFor && this.highResCoverFor === this.track?.songKey) {
+      try {
+        const incoming = Buffer.from(msg.coverBase64, 'base64');
+        if (incoming.length && incoming.length <= (this.coverBuffer ? this.coverBuffer.length : 0)) return;
+      } catch { /* fall through to normal handling */ }
+    }
+    if (this.coverVersion === `smto:${hash}`) return;
+    try {
+      const buffer = Buffer.from(msg.coverBase64, 'base64');
+      if (!buffer.length) return;
+      this.coverBuffer = buffer;
+      this.coverMime = msg.coverMime || 'image/jpeg';
+      this.coverVersion = `smto:${hash}`;
+      this._emitPlayer();
+    } catch { /* ignore broken artwork */ }
+  }
+
+  _setCover(buffer, mime) {
+    const hash = crypto.createHash('md5').update(buffer).digest('hex');
+    this.coverBuffer = buffer;
+    this.coverMime = mime || 'image/jpeg';
+    this.coverVersion = `cover:${hash}`;
+    if (this.track) this.highResCoverFor = this.track.songKey;
+    this._emitPlayer();
+  }
+
+  _clearCover() {
+    this.coverBuffer = null;
+    this.coverMime = '';
+    this.coverVersion = '';
+    this.highResCoverFor = '';
+    this.smctCoverHash = '';
+  }
+
+  _applyBridgeStatus(status, at) {
+    if (!this.track) return;
+    if (status !== this.lastBridgeStatus) {
+      this.log('[player] bridge status', `${this.lastBridgeStatus || '?'} -> ${status}`);
+      this.lastBridgeStatus = status;
+    }
+
+    if (status === 'stopped' || status === 'closed') {
+      this.rawStatus = status;
+      if (!this.stoppedSince) this.stoppedSince = at;
+      this.clock.setPlaying(false, at);
+    } else if (status === 'playing') {
+      this.rawStatus = 'playing';
+      this.stoppedSince = 0;
+      this.clock.setPlaying(true, at);
+    } else if (status === 'paused') {
+      this.rawStatus = 'paused';
+      this.stoppedSince = 0;
+      this.clock.setPlaying(false, at);
+    } else {
+      // 'opened' / 'changing': transient loading transitions. If the local
+      // clock was already playing, keep it running; otherwise stay paused.
+      if (!this.clock.playing) {
+        this.rawStatus = status;
+        this.clock.setPlaying(false, at);
+      }
+    }
+  }
+
+  _tick() {
+    if (!this.started) return;
+    const now = nowMs();
+    this._pollBridgeState();
+    this._pollUiState();
+    if (this.track) {
+      if (this.stoppedSince && now - this.stoppedSince > STOPPED_GRACE_MS && this.rawStatus !== 'playing') {
+        this.log('[player] stopping stale track');
+        this._clearTrack();
+      }
+    }
+    if (this.track) this._emitPlayer();
+  }
+
+  _tryApplyIni() {
+    if (!this.track || this.timelineReliable) return;
+    const snap = this.iniReader.read();
+    if (!snap || !Number.isFinite(snap.position) || snap.position < 0) return;
+    if (!iniTitleMatchesSong(snap.title, this.track)) return;
+
+    const localAt = this.clock.positionAt(snap.mtimeMs);
+    const result = this.iniSync.observe(
+      this.track.songKey,
+      snap.position,
+      localAt,
+      this.rawStatus === 'playing'
+    );
+    if (!result) return;
+
+    if (result.sync) {
+      this.clock.sync(result.position, snap.mtimeMs, this.rawStatus === 'playing');
+      this.log(
+        '[player] checkpoint sync',
+        result.adopted ? 'adopted-in-progress' : 'seek',
+        `${result.position}ms`,
+        `lead=${Math.round(result.leadMs)}ms`
+      );
+    } else if (result.first) {
+      this.log('[player] checkpoint lead', `${Math.round(result.leadMs)}ms`);
+    }
+    if (this.track.knownDurationMs) this.clock.setDuration(this.track.knownDurationMs);
+  }
+
+  _loadLyricsAndArt(track, options = {}) {
+    this._abortFetch();
+    const token = ++this.fetchToken;
+    this.abortController = new AbortController();
+    const signal = this.abortController.signal;
+    const force = !!(options && options.force);
+    if (force) this.currentSongInfo = null;
+    const cached = force ? null : this.cache.get(track);
+    if (cached && cached.result && cached.result.lines && cached.result.lines.length) {
+      this.log('[player] lyrics cache hit');
+      this.currentSongInfo =
+        cached.songInfo || (cached.result && cached.result.matchedSong) || null;
+      this._applyLyricsResult(track, cached.result, cached.songInfo || null, token);
+      this._fetchHighResCover(track, cached.songInfo || cached.result.matchedSong || null, token, signal);
+      this._maybeRecheckMatchForDuration();
+      return;
+    }
+
+    this._emitLyrics({
+      songKey: track.songKey,
+      status: 'loading',
+      lines: [],
+      message: '正在寻找歌词',
+      source: '',
+      hasWordTiming: false,
+    });
+
+    // Fetching a song match first gives us duration, artwork and a hash for a
+    // much more accurate lyric lookup.
+    (async () => {
+      let songInfo = null;
+      const searchDurationMs =
+        this.actualDurationMs ||
+        (this.track && this.track.songKey === track.songKey ? this.clock.durationMs : 0);
+      try {
+        const search = await lyricsApi.searchKugouSong({
+          title: track.title,
+          artist: track.artist,
+          durationMs: searchDurationMs,
+          album: track.album || '',
+          signal,
+        });
+        songInfo = search.best || null;
+      } catch (err) {
+        if (err && err.code === 'ABORT_ERR') return;
+        this.log('[player] song search failed:', err.message);
+      }
+      if (!this.track || this.track.songKey !== track.songKey || token !== this.fetchToken) return;
+      this.currentSongInfo = songInfo;
+      if (songInfo) {
+        const tags = Array.isArray(songInfo.versionTags) && songInfo.versionTags.length
+          ? ` tags=${songInfo.versionTags.join(',')}`
+          : '';
+        this.log(
+          '[player] song match:',
+          `${songInfo.artist} - ${songInfo.title}`,
+          `album=${songInfo.album || '?'}`,
+          `lookupAlbum=${track.album || '?'}`,
+          `${songInfo.durationMs}ms${tags}`
+        );
+        if (!this.actualDurationMs && songInfo.durationMs) {
+          track.knownDurationMs = Math.max(track.knownDurationMs || 0, songInfo.durationMs);
+          this.clock.setDuration(track.knownDurationMs);
+        }
+        this._tryApplyIni();
+        this._emitPlayer();
+        this._fetchHighResCover(track, songInfo, token, signal);
+      } else {
+        this.log('[player] song match: none');
+      }
+
+      try {
+        const result = await lyricsApi.fetchLyrics({
+          title: track.title,
+          artist: track.artist,
+          durationMs: songInfo ? songInfo.durationMs : this.actualDurationMs || 0,
+          album: track.album || '',
+          songInfo,
+          signal,
+        });
+        if (!result) {
+          if (this._isCurrent(track, token)) {
+            this.currentSongInfo = songInfo || null;
+            this.cache.set(track, {
+              title: track.title,
+              artist: track.artist,
+              songInfo: songInfo || null,
+              result: null,
+              noneAt: nowMs(),
+            });
+            this._emitLyrics({
+              songKey: track.songKey,
+              status: 'none',
+              lines: [],
+              message: '这首歌暂时没有同步歌词',
+              source: '',
+              hasWordTiming: false,
+            });
+            this._maybeRecheckMatchForDuration();
+          }
+          return;
+        }
+        this.cache.set(track, {
+          title: track.title,
+          artist: track.artist,
+          songInfo: songInfo || result.matchedSong || null,
+          result,
+        });
+        if (!this._isCurrent(track, token)) return;
+        this.currentSongInfo = songInfo || result.matchedSong || null;
+        this.lyricsRetryCount = 0;
+        this._applyLyricsResult(track, result, songInfo || result.matchedSong || null, token);
+        this._maybeRecheckMatchForDuration();
+      } catch (err) {
+        if (err && err.code === 'ABORT_ERR') return;
+        if (!this._isCurrent(track, token)) return;
+        this.log('[player] lyrics fetch failed:', err.message);
+        this._emitLyrics({
+          songKey: track.songKey,
+          status: 'error',
+          lines: [],
+          message: '歌词获取失败，稍后会自动重试',
+          source: '',
+          hasWordTiming: false,
+        });
+        this.lyricsRetryCount++;
+        this._scheduleLyricsRetry(track, token);
+      }
+    })();
+  }
+
+  _isCurrent(track, token) {
+    return !!(this.track && this.track.songKey === track.songKey && token === this.fetchToken);
+  }
+
+  _applyLyricsResult(track, result, songInfo, token) {
+    if (!this._isCurrent(track, token)) return;
+    if (!this.actualDurationMs && result && result.totalMs) {
+      track.knownDurationMs = Math.max(track.knownDurationMs || 0, Number(result.totalMs) || 0);
+      this.clock.setDuration(track.knownDurationMs);
+    }
+    if (!this.actualDurationMs && songInfo && songInfo.durationMs) {
+      track.knownDurationMs = Math.max(track.knownDurationMs || 0, songInfo.durationMs);
+      this.clock.setDuration(track.knownDurationMs);
+    }
+    this.currentLyrics = result;
+    this.log(`[player] lyrics ready: format=${result.format || '?'} lines=${result.lines ? result.lines.length : 0} wordTiming=${!!result.hasWordTiming}`);
+    this._emitLyrics({
+      songKey: track.songKey,
+      status: 'ready',
+      lines: result.lines || [],
+      source: result.source || 'kugou',
+      format: result.format || '',
+      hasWordTiming: !!result.hasWordTiming,
+      message: '',
+    });
+    this._emitPlayer();
+  }
+
+  _scheduleLyricsRetry(track, token) {
+    this._stopRetryTimer();
+    const delay = LYRICS_RETRY_MS + Math.min(20000, this.lyricsRetryCount * 5000);
+    this.lyricsRetryTimer = setTimeout(() => {
+      this.lyricsRetryTimer = null;
+      if (!this._isCurrent(track, token)) return;
+      this.cache.delete(track);
+      this._loadLyricsAndArt(track);
+    }, delay);
+  }
+
+  _stopRetryTimer() {
+    if (this.lyricsRetryTimer) clearTimeout(this.lyricsRetryTimer);
+    this.lyricsRetryTimer = null;
+  }
+
+  _abortFetch() {
+    if (this.abortController) {
+      try { this.abortController.abort(); } catch { /* ignore */ }
+    }
+    this.abortController = null;
+    this.fetchToken++;
+    this._stopRetryTimer();
+  }
+
+  async _fetchHighResCover(track, songInfo, token, signal) {
+    const url = songInfo && songInfo.coverUrl;
+    if (!url) return;
+    // Keep the current media-session thumbnail when the selected search
+    // result points at a different album. This avoids replacing the correct
+    // KuGou artwork with a wrong-version cover; a missing album on either side
+    // is not considered a conflict.
+    if (
+      this.coverVersion.startsWith('smto:') &&
+      !lyricsApi.albumsCompatible(track.album || '', songInfo.album || '')
+    ) {
+      this.log(
+        '[player] high-res cover skipped: album mismatch',
+        `lookup=${track.album || '?'}`,
+        `match=${songInfo.album || '?'}`
+      );
+      return;
+    }
+    const myToken = String(this.coverFetchToken + 1);
+    this.coverFetchToken++;
+    if (!this._isCurrent(track, token)) return;
+    try {
+      const res = await lyricsApi.kugouRequest(url, { signal, binary: true, timeoutMs: 10000 });
+      if (res.statusCode !== 200 || !res.buffer || !res.buffer.length) return;
+      if (res.buffer.length > 10 * 1024 * 1024) return;
+      const mime = res.headers['content-type'] && res.headers['content-type'].startsWith('image/')
+        ? res.headers['content-type'].split(';')[0]
+        : 'image/jpeg';
+      if (!this._isCurrent(track, token) || myToken !== String(this.coverFetchToken)) return;
+      // Don't overwrite a newer SMTC cover for another song with this result.
+      this._setCover(res.buffer, mime);
+    } catch (err) {
+      if (err && err.code === 'ABORT_ERR') return;
+      this.log('[player] cover fetch failed:', err.message);
+    }
+  }
+
+  _clearTrack() {
+    this._abortFetch();
+    this._stopRetryTimer();
+    this.track = null;
+    this.rawStatus = 'idle';
+    this.rawNote = '';
+    this.smct = null;
+    this.stoppedSince = 0;
+    this.missingTitleSince = 0;
+    this.clock.reset(0, nowMs(), false);
+    this.currentLyrics = null;
+    this.currentSongInfo = null;
+    this.actualDurationMs = 0;
+    this.durationRetryDone = false;
+    this.iniSync.reset();
+    this.uiSync.reset(nowMs());
+    this._clearCover();
+    this._emitLyrics({
+      songKey: '',
+      status: 'idle',
+      lines: [],
+      message: '',
+      source: '',
+      hasWordTiming: false,
+    });
+  }
+}
+
+module.exports = {
+  PlayerService,
+  PlaybackClock,
+  IniCheckpointSync,
+  UiTimeSync,
+  KugouIniReader,
+  LyricsDiskCache,
+  makeSongKey,
+  isLikelySameTrack,
+  iniTitleMatchesSong,
+  normalizeKeyPart,
+  splitTitleArtistForDisplay,
+  clean,
+};

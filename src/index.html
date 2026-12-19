@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>浮词</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body class="is-idle" data-backdrop="soft">
+    <main id="app">
+      <div class="cover-stage" aria-hidden="true">
+        <img class="cover-img" id="coverA" alt="" draggable="false" />
+        <img class="cover-img" id="coverB" alt="" draggable="false" />
+      </div>
+      <div class="window-drag" aria-hidden="true"></div>
+      <section class="lyrics-layer" id="lyricsLayer" aria-live="polite" aria-atomic="true"></section>
+    </main>
+    <script src="renderer.js"></script>
+  </body>
+</html>

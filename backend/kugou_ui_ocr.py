@@ -1,0 +1,530 @@
+# -*- coding: utf-8 -*-
+"""Read KuGou's current playback time from its own player window.
+
+KuGou does not publish a timeline through SMTC.  Its main window nevertheless
+shows a ``mm:ss / mm:ss`` clock at the bottom.  We can capture that window with
+Win32 PrintWindow without activating or bringing it to the front, then read the
+clock with the Windows OCR engine.  The captured image and OCR result stay on
+this machine.
+
+This is deliberately a best-effort source: KuGou's main window must exist and
+must not be minimized.  PrintWindow returns a blank surface for CEF when the
+window is minimized.  A lower-integrity process can also be denied PrintWindow
+by Windows UIPI; when that happens we fall back to BitBlt from the window DC,
+which can still read the already-rendered surface.  Callers should fall back to
+their local clock when no OCR sample is available.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import ctypes
+import io
+import json
+import os
+import re
+import struct
+import sys
+import threading
+import time
+from ctypes import wintypes
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+VENDOR = os.path.join(HERE, "vendor")
+if VENDOR not in sys.path:
+    sys.path.insert(0, VENDOR)
+
+USER32 = ctypes.WinDLL("user32", use_last_error=True)
+GDI32 = ctypes.WinDLL("gdi32", use_last_error=True)
+
+try:
+    USER32.SetProcessDPIAware.restype = wintypes.BOOL
+    USER32.SetProcessDPIAware()
+except Exception:
+    pass
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", ctypes.c_long),
+        ("biHeight", ctypes.c_long),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", ctypes.c_long),
+        ("biYPelsPerMeter", ctypes.c_long),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class _BITMAPINFO(ctypes.Structure):
+    _fields_ = [
+        ("bmiHeader", _BITMAPINFOHEADER),
+        ("bmiColors", wintypes.DWORD * 3),
+    ]
+
+
+_ENUM_PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+USER32.EnumWindows.argtypes = [_ENUM_PROC, wintypes.LPARAM]
+USER32.EnumWindows.restype = wintypes.BOOL
+USER32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+USER32.GetClassNameW.restype = ctypes.c_int
+USER32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+USER32.GetWindowTextW.restype = ctypes.c_int
+USER32.IsWindowVisible.argtypes = [wintypes.HWND]
+USER32.IsWindowVisible.restype = wintypes.BOOL
+USER32.IsIconic.argtypes = [wintypes.HWND]
+USER32.IsIconic.restype = wintypes.BOOL
+USER32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(_RECT)]
+USER32.GetWindowRect.restype = wintypes.BOOL
+USER32.GetWindowDC.argtypes = [wintypes.HWND]
+USER32.GetWindowDC.restype = wintypes.HDC
+USER32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+USER32.ReleaseDC.restype = ctypes.c_int
+USER32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+USER32.PrintWindow.restype = wintypes.BOOL
+GDI32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+GDI32.CreateCompatibleDC.restype = wintypes.HDC
+GDI32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+GDI32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+GDI32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+GDI32.SelectObject.restype = wintypes.HGDIOBJ
+GDI32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+GDI32.DeleteObject.restype = wintypes.BOOL
+GDI32.DeleteDC.argtypes = [wintypes.HDC]
+GDI32.DeleteDC.restype = wintypes.BOOL
+GDI32.GetDIBits.argtypes = [
+    wintypes.HDC,
+    wintypes.HBITMAP,
+    wintypes.UINT,
+    wintypes.UINT,
+    ctypes.c_void_p,
+    ctypes.POINTER(_BITMAPINFO),
+    wintypes.UINT,
+]
+GDI32.GetDIBits.restype = ctypes.c_int
+GDI32.BitBlt.argtypes = [
+    wintypes.HDC,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.HDC,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.DWORD,
+]
+GDI32.BitBlt.restype = wintypes.BOOL
+
+
+def _window_text(hwnd):
+    buf = ctypes.create_unicode_buffer(512)
+    USER32.GetWindowTextW(hwnd, buf, len(buf))
+    return buf.value
+
+
+def _class_name(hwnd):
+    buf = ctypes.create_unicode_buffer(256)
+    USER32.GetClassNameW(hwnd, buf, len(buf))
+    return buf.value
+
+
+def find_kugou_window():
+    """Return the biggest visible, non-minimized KuGou main window.
+
+    The desktop-lyrics window and phone-transfer/message popups use the same
+    window class.  The main window is the large one whose title contains
+    ``酷狗音乐``; filter those auxiliary windows out explicitly as well.
+    """
+
+    candidates = []
+
+    def cb(hwnd, _lparam):
+        try:
+            if not USER32.IsWindowVisible(hwnd) or USER32.IsIconic(hwnd):
+                return True
+            if _class_name(hwnd) != "kugou_ui":
+                return True
+            title = _window_text(hwnd)
+            if not title or "桌面歌词" in title or "传歌到设备" in title or "手机传歌" in title:
+                return True
+            if title in ("信息", "歌单信息", "消息中心"):
+                return True
+            rect = _RECT()
+            if not USER32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return True
+            width = rect.right - rect.left
+            height = rect.bottom - rect.top
+            if width < 600 or height < 400:
+                return True
+            score = (width * height) + (10_000_000_000 if "酷狗音乐" in title else 0)
+            candidates.append(
+                {
+                    "hwnd": int(hwnd),
+                    "title": title,
+                    "rect": (rect.left, rect.top, rect.right, rect.bottom),
+                    "width": width,
+                    "height": height,
+                    "score": score,
+                }
+            )
+        except Exception:
+            pass
+        return True
+
+    USER32.EnumWindows(_ENUM_PROC(cb), 0)
+    if not candidates:
+        return None
+    return max(candidates, key=lambda item: item["score"])
+
+
+def capture_bottom_bmp(hwnd, info=None):
+    """Capture KuGou's bottom player bar as a 24-bit BMP byte string.
+
+    PrintWindow renders into a size-compatible bitmap without activating or
+    moving the source window.  If Windows UIPI denies PrintWindow (for example
+    a low-integrity app reading a medium-integrity KuGou window), BitBlt reads
+    the same already-rendered surface.  We ask GDI for top-down 24-bit pixels,
+    crop the last ~16% of the window (the player bar), and wrap the BGR rows in
+    a standard bottom-up BMP.
+    """
+    rect = _RECT()
+    if not USER32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        raise OSError("GetWindowRect failed")
+    width = rect.right - rect.left
+    height = rect.bottom - rect.top
+    if width <= 0 or height <= 0 or width > 8000 or height > 5000:
+        raise OSError("invalid window size")
+    if USER32.IsIconic(hwnd):
+        raise RuntimeError("window is minimized")
+
+    window_dc = USER32.GetWindowDC(hwnd)
+    if not window_dc:
+        raise OSError("GetWindowDC failed")
+    mem_dc = None
+    bitmap = None
+    old = None
+    selected = False
+    try:
+        mem_dc = GDI32.CreateCompatibleDC(window_dc)
+        if not mem_dc:
+            raise OSError("CreateCompatibleDC failed")
+        bitmap = GDI32.CreateCompatibleBitmap(window_dc, width, height)
+        if not bitmap:
+            raise OSError("CreateCompatibleBitmap failed")
+        old = GDI32.SelectObject(mem_dc, bitmap)
+        selected = True
+        ok = USER32.PrintWindow(hwnd, mem_dc, 2)
+        if not ok:
+            ok = USER32.PrintWindow(hwnd, mem_dc, 0)
+        if ok:
+            capture_method = "printwindow"
+        else:
+            # UIPI can deny PrintWindow from a lower-integrity process (for
+            # example when this app is started from a low-integrity sandbox
+            # while KuGou runs at medium integrity).  The already-rendered
+            # window surface is still readable with a GDI BitBlt.
+            if not GDI32.BitBlt(mem_dc, 0, 0, width, height, window_dc, 0, 0, 0x00CC0020):
+                raise OSError("PrintWindow and BitBlt failed")
+            capture_method = "bitblt"
+        if info is not None:
+            info["captureMethod"] = capture_method
+
+        # GetDIBits documents that its bitmap must not be selected into the DC.
+        GDI32.SelectObject(mem_dc, old)
+        selected = False
+        row_stride = ((width * 3 + 3) // 4) * 4
+        buffer = ctypes.create_string_buffer(row_stride * height)
+        bmi = _BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = width
+        bmi.bmiHeader.biHeight = -height
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 24
+        bmi.bmiHeader.biCompression = 0
+        lines = GDI32.GetDIBits(mem_dc, bitmap, 0, height, buffer, ctypes.byref(bmi), 0)
+        if not lines:
+            raise OSError("GetDIBits failed")
+
+        top = max(0, min(height - 1, int(height * 0.84)))
+        crop_height = height - top
+        raw = bytes(buffer)
+        rows = []
+        for y in range(top, height):
+            start = y * row_stride
+            rows.append(raw[start:start + row_stride])
+        rows.reverse()  # BMP stores rows bottom-up.
+        pixels = b"".join(rows)
+
+        info_size = 40
+        pixel_offset = 14 + info_size
+        file_size = pixel_offset + len(pixels)
+        file_header = struct.pack("<2sIHHI", b"BM", file_size, 0, 0, pixel_offset)
+        info_header = struct.pack(
+            "<IiiHHIIiiII",
+            info_size,
+            width,
+            crop_height,
+            1,
+            24,
+            0,
+            len(pixels),
+            0,
+            0,
+            0,
+            0,
+        )
+        return file_header + info_header + pixels
+    finally:
+        if selected and mem_dc and old:
+            try:
+                GDI32.SelectObject(mem_dc, old)
+            except Exception:
+                pass
+        if bitmap:
+            try:
+                GDI32.DeleteObject(bitmap)
+            except Exception:
+                pass
+        if mem_dc:
+            try:
+                GDI32.DeleteDC(mem_dc)
+            except Exception:
+                pass
+        try:
+            USER32.ReleaseDC(hwnd, window_dc)
+        except Exception:
+            pass
+
+
+_OCR_THREAD_LOCAL = threading.local()
+_TIME_RE = re.compile(r"(\d{1,2})\s+(\d{2})\s*/\s*(\d{1,2})\s+(\d{2})")
+
+
+def _get_ocr_engine():
+    engine = getattr(_OCR_THREAD_LOCAL, "engine", None)
+    if engine is not None:
+        return engine
+    from winrt.windows.media.ocr import OcrEngine
+
+    engine = OcrEngine.try_create_from_user_profile_languages()
+    if engine is None:
+        raise RuntimeError("Windows OCR has no usable language")
+    _OCR_THREAD_LOCAL.engine = engine
+    return engine
+
+
+def parse_clock_text(text):
+    """Parse the bottom-player ``mm:ss / mm:ss`` clock from OCR output."""
+    normalized = re.sub(r"[^\d/]+", " ", str(text or ""))
+    for match in _TIME_RE.finditer(normalized):
+        minutes, seconds, total_minutes, total_seconds = (int(x) for x in match.groups())
+        if seconds >= 60 or total_seconds >= 60:
+            continue
+        current = minutes * 60 + seconds
+        total = total_minutes * 60 + total_seconds
+        if total <= 0 or current > total + 2:
+            continue
+        return {
+            "positionMs": current * 1000,
+            "durationMs": total * 1000,
+            "raw": match.group(0),
+        }
+    return None
+
+
+async def _recognize_ocr_bytes(ocr_bytes):
+    from winrt.windows.graphics.imaging import BitmapDecoder
+    from winrt.windows.storage.streams import DataWriter, InMemoryRandomAccessStream
+
+    stream = InMemoryRandomAccessStream()
+    writer = DataWriter(stream)
+    writer.write_bytes(ocr_bytes)
+    await writer.store_async()
+    await writer.flush_async()
+    stream.seek(0)
+    decoder = await BitmapDecoder.create_async(stream)
+    bitmap = await decoder.get_software_bitmap_async()
+    engine = _get_ocr_engine()
+    return await engine.recognize_async(bitmap)
+
+
+async def _read_ocr_bmp(bmp_bytes):
+    # Windows OCR is noticeably more reliable on the small bottom-bar digits
+    # after high-quality enlargement.  Nearest-neighbour/GDI stretch is not
+    # good enough (it commonly loses leading zeros); Pillow's Lanczos is.
+    # One scale can still drop the current minute digits on some frames, so
+    # try a full-bar 3x and 2x pass, then a tighter time-label crop.
+    candidates = []
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(bmp_bytes)) as source:
+            image = source.convert("RGB")
+            width, height = image.size
+            for scale in (3, 2):
+                if width * scale > 6000:
+                    continue
+                output = io.BytesIO()
+                image.resize(
+                    (width * scale, height * scale), Image.Resampling.LANCZOS
+                ).save(output, format="PNG")
+                candidates.append(output.getvalue())
+            crop = image.crop(
+                (
+                    int(width * 0.18),
+                    int(height * 0.38),
+                    int(width * 0.40),
+                    int(height * 0.88),
+                )
+            )
+            if crop.width > 0 and crop.height > 0:
+                output = io.BytesIO()
+                crop.resize(
+                    (crop.width * 3, crop.height * 3), Image.Resampling.LANCZOS
+                ).save(output, format="PNG")
+                candidates.append(output.getvalue())
+    except Exception:
+        candidates.append(bmp_bytes)
+
+    last_result = None
+    for candidate in candidates:
+        result = await _recognize_ocr_bytes(candidate)
+        last_result = result
+        if parse_clock_text(result.text):
+            return result
+    if last_result is not None:
+        return last_result
+    return await _recognize_ocr_bytes(bmp_bytes)
+
+
+async def read_kugou_ui_sample():
+    """Capture and OCR the current KuGou player clock, or return ok=false."""
+    started_at = int(time.time() * 1000)
+    window = find_kugou_window()
+    if not window:
+        return {
+            "ok": False,
+            "error": "no-visible-kugou-window",
+            "observedAt": started_at,
+            "source": "kugou-window-ocr",
+        }
+    capture_info = {}
+    try:
+        bmp = capture_bottom_bmp(window["hwnd"], capture_info)
+        result = await _read_ocr_bmp(bmp)
+        parsed = parse_clock_text(result.text)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": str(exc) or exc.__class__.__name__,
+            "windowTitle": window["title"],
+            "observedAt": started_at,
+            "source": "kugou-window-ocr",
+        }
+    if not parsed:
+        return {
+            "ok": False,
+            "error": "clock-not-found",
+            "raw": result.text,
+            "windowTitle": window["title"],
+            "observedAt": started_at,
+            "source": "kugou-window-ocr",
+            "captureMethod": capture_info.get("captureMethod", ""),
+        }
+    return {
+        "ok": True,
+        "positionMs": parsed["positionMs"],
+        "durationMs": parsed["durationMs"],
+        "observedAt": started_at,
+        "windowTitle": window["title"],
+        "raw": parsed["raw"],
+        "source": "kugou-window-ocr",
+        "captureMethod": capture_info.get("captureMethod", ""),
+    }
+
+
+def _write_json_atomic(path, payload):
+    target = os.path.abspath(path)
+    temp = f"{target}.{os.getpid()}.{threading.get_ident()}.tmp"
+    data = json.dumps(payload, ensure_ascii=False)
+    try:
+        with open(temp, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(data)
+            handle.flush()
+        for _ in range(6):
+            try:
+                os.replace(temp, target)
+                return
+            except PermissionError:
+                time.sleep(0.02)
+        with open(target, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(data)
+    except Exception:
+        pass
+    finally:
+        try:
+            if os.path.exists(temp):
+                os.remove(temp)
+        except Exception:
+            pass
+
+
+async def _ui_reader_loop(state_file, interval):
+    while True:
+        cycle_start = time.monotonic()
+        try:
+            sample = await read_kugou_ui_sample()
+        except Exception as exc:
+            sample = {
+                "ok": False,
+                "error": str(exc) or exc.__class__.__name__,
+                "observedAt": int(time.time() * 1000),
+                "source": "kugou-window-ocr",
+            }
+        if state_file:
+            _write_json_atomic(state_file, sample)
+        elapsed = time.monotonic() - cycle_start
+        await asyncio.sleep(max(0.2, interval - elapsed))
+
+
+def start_ui_reader_thread(state_file, interval=0.8):
+    """Start the OCR reader in a daemon thread; safe to ignore if unavailable."""
+    def target():
+        try:
+            asyncio.run(_ui_reader_loop(state_file, interval))
+        except Exception:
+            # The bridge keeps running. The local clock remains the fallback.
+            return
+
+    thread = threading.Thread(target=target, name="kugou-ui-ocr", daemon=True)
+    thread.start()
+    return thread
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--state-file", default="")
+    parser.add_argument("--interval", type=float, default=0.8)
+    args = parser.parse_args()
+    if args.state_file:
+        try:
+            asyncio.run(_ui_reader_loop(args.state_file, args.interval))
+        except KeyboardInterrupt:
+            pass
+    else:
+        print(json.dumps(asyncio.run(read_kugou_ui_sample()), ensure_ascii=False))

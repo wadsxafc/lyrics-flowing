@@ -1,0 +1,1568 @@
+(() => {
+  'use strict';
+
+  const SANS = '"Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif';
+  const DEFAULT_ACCENT = '#ffd66b';
+  const DEFAULT_ACCENT_RGB = '255, 214, 107';
+  const MAX_TOKENS = 7;
+  // KuGou's own lyrics are rendered continuously and arrive on screen slightly
+  // later than our discrete token entrance. Lead our timeline a little so the
+  // first visible word of a line still lands with the vocal.
+  const LYRIC_DISPLAY_LEAD_MS = 100;
+  const COVER_PAN_LONG_PRESS_MS = 450;
+  const COVER_PAN_MOVE_TOLERANCE = 6;
+  const COVER_PAN_DEFAULT = 50;
+
+  const $ = (id) => document.getElementById(id);
+  const appEl = $('app');
+  const lyricsLayer = $('lyricsLayer');
+  const coverStage = document.querySelector('.cover-stage');
+  const coverImgs = [$('coverA'), $('coverB')];
+  const measureCanvas = document.createElement('canvas');
+  measureCanvas.width = 8;
+  measureCanvas.height = 8;
+  const measureCtx = measureCanvas.getContext('2d');
+
+  const ui = {
+    player: null,
+    lyrics: null,
+    lyricsForSong: '',
+    pendingLyrics: null,
+    mode: 'boot', // boot | message | ready
+    playing: false,
+    localPos: 0,
+    lastFramePerf: performance.now(),
+    lineIndex: -2,
+    lineMode: '',
+    waiting: false,
+    lines: [],
+    tokens: [],
+    messageKey: '',
+    messagePrimary: '',
+    messageSecondary: '',
+    coverUrl: '',
+    coverIndex: 0,
+    coverToken: 0,
+    coverPanX: COVER_PAN_DEFAULT,
+    coverPanY: COVER_PAN_DEFAULT,
+    coverPress: null,
+    paletteToken: 0,
+    bootstrapped: false,
+    reflowLocked: false,
+    lyricLayout: 'center',
+    windowActive: true,
+    ignoreLayoutClickUntil: 0,
+    refreshSeq: 0,
+  };
+
+  // ---------------------------------------------------------------------------
+  // Small utilities
+  // ---------------------------------------------------------------------------
+  const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+  const easeOutCubic = (t) => 1 - Math.pow(1 - t, 3);
+  const pad2 = (n) => String(n).padStart(2, '0');
+
+  function hashString(input) {
+    let h = 2166136261 >>> 0;
+    const s = String(input || '');
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
+
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function next() {
+      a = (a + 0x6d2b79f5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function detectLocale(text) {
+    if (/[\u3040-\u30ff\u31f0-\u31ff]/.test(text)) return 'ja';
+    if (/[\uac00-\ud7af]/.test(text)) return 'ko';
+    if (/[\u3400-\u9fff]/.test(text)) return 'zh';
+    return 'en';
+  }
+
+  function isCjkChar(ch) {
+    return /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff]/u.test(ch || '');
+  }
+
+  function isVisibleChar(ch) {
+    return !!ch && !/\s/u.test(ch);
+  }
+
+  function visibleCountOf(text) {
+    return Array.from(String(text || '')).filter(isVisibleChar).length;
+  }
+
+  function karaokeWeight(ch) {
+    if (isCjkChar(ch)) return 1;
+    if (/[A-Za-z0-9]/.test(ch)) return 0.58;
+    if (/[，。！？、；：,.!?;:…—\-\"'“”‘’（）()《》<>]/.test(ch)) return 0.32;
+    return 0.65;
+  }
+
+  function makeCues(chars) {
+    return chars.map((c) => ({
+      start: c.start,
+      end: Math.max(c.start + 1, c.end),
+      weight: karaokeWeight(c.c),
+    }));
+  }
+
+  function validRange(start, end, length) {
+    return Number.isInteger(start) && Number.isInteger(end) && start >= 0 && end <= length && end > start;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Timed character + token preparation
+  // ---------------------------------------------------------------------------
+  function trimCharRange(chars, start, end) {
+    let s = start;
+    let e = end;
+    while (s < e && !isVisibleChar(chars[s].c)) s++;
+    while (e > s && !isVisibleChar(chars[e - 1].c)) e--;
+    return { start: s, end: e };
+  }
+
+  function buildCharTimeline(line) {
+    const lineStart = Number(line.start) || 0;
+    const lineEnd = Number(line.end) > lineStart ? Number(line.end) : lineStart + 6000;
+    let chars = null;
+
+    if (Array.isArray(line.words) && line.words.length) {
+      const out = [];
+      for (const word of line.words) {
+        const cps = Array.from(String(word.text == null ? '' : word.text));
+        if (!cps.length) continue;
+        const weights = cps.map((c) => (/\s/u.test(c) ? 0.32 : 1));
+        const totalWeight = weights.reduce((a, b) => a + b, 0) || 1;
+        const wStart = Math.max(0, Number(word.start) || 0);
+        const wEnd = Math.max(wStart + 30, Number(word.end) || 0);
+        const span = Math.max(30, wEnd - wStart);
+        let t = wStart;
+        for (let i = 0; i < cps.length; i++) {
+          const d = (span * weights[i]) / totalWeight;
+          out.push({ c: cps[i], start: t, end: t + d });
+          t += d;
+        }
+      }
+      const trimmed = trimCharRange(out, 0, out.length);
+      if (trimmed.end > trimmed.start) chars = out.slice(trimmed.start, trimmed.end);
+    }
+
+    if (!chars) {
+      const raw = Array.from(String(line.text == null ? '' : line.text));
+      const trimmed = trimCharRange(raw.map((c) => ({ c, start: 0, end: 0 })), 0, raw.length);
+      chars = raw.slice(trimmed.start, trimmed.end).map((c) => ({ c, start: 0, end: 0 }));
+      const weights = chars.map(({ c }) => {
+        if (/\s/u.test(c)) return 0.22;
+        if (/[，。！？、；：,.!?;:…—\-\"'“”‘’（）()《》<>]/.test(c)) return 0.28;
+        if (/[A-Za-z0-9]/.test(c)) return 0.62;
+        return 1;
+      });
+      const total = weights.reduce((a, b) => a + b, 0) || 1;
+      const span = Math.max(450, lineEnd - lineStart);
+      let acc = lineStart;
+      for (let i = 0; i < chars.length; i++) {
+        chars[i].start = acc;
+        chars[i].end = acc + (span * weights[i]) / total;
+        acc = chars[i].end;
+      }
+    }
+
+    for (const ch of chars) {
+      if (!(ch.end > ch.start)) ch.end = ch.start + 30;
+    }
+    return chars;
+  }
+
+  function segmentSpans(chars, text) {
+    const spans = [];
+    try {
+      const Seg = Intl.Segmenter;
+      if (!Seg) throw new Error('no segmenter');
+      const seg = new Seg(detectLocale(text), { granularity: 'word' });
+      let pos = 0;
+      let pendingStart = -1;
+      for (const part of seg.segment(text)) {
+        const len = Array.from(part.segment).length;
+        const start = pos;
+        const end = pos + len;
+        pos = end;
+        if (part.isWordLike) {
+          spans.push({ start: pendingStart >= 0 ? pendingStart : start, end });
+          pendingStart = -1;
+        } else if (spans.length) {
+          spans[spans.length - 1].end = end;
+        } else if (pendingStart < 0) {
+          pendingStart = start;
+        }
+      }
+      // Trailing punctuation/space is already attached to the final word.
+    } catch {
+      // Fallback: code-point sized chunks. This is only used if Intl.Segmenter
+      // is unavailable (it is present in Electron's Chromium).
+      let pos = 0;
+      while (pos < chars.length) {
+        const next = Math.min(chars.length, pos + (isCjkChar(chars[pos].c) ? 1 : 2));
+        spans.push({ start: pos, end: next });
+        pos = next;
+      }
+    }
+    return spans;
+  }
+
+  function cleanSpans(spans, chars) {
+    const out = [];
+    for (const span of spans) {
+      const trimmed = trimCharRange(chars, span.start, span.end);
+      if (trimmed.end > trimmed.start) out.push(trimmed);
+    }
+    // De-duplicate any overlapping spans produced by unusual punctuation input.
+    const merged = [];
+    for (const span of out) {
+      if (merged.length && span.start < merged[merged.length - 1].end) {
+        merged[merged.length - 1].end = Math.max(merged[merged.length - 1].end, span.end);
+      } else {
+        merged.push(span);
+      }
+    }
+    return merged;
+  }
+
+  function cjkSplittable(chars, span) {
+    const list = [];
+    for (let i = span.start; i < span.end; i++) {
+      const ch = chars[i].c;
+      if (/\s/u.test(ch)) continue;
+      if (!isCjkChar(ch)) return false;
+      list.push(i);
+    }
+    return list.length >= 2 ? list : null;
+  }
+
+  function tokenizeChars(chars, maxTokens) {
+    const text = chars.map((c) => c.c).join('');
+    let spans = cleanSpans(segmentSpans(chars, text), chars);
+
+    if (!spans.length) {
+      // Pure punctuation / symbols. Show it, grouped into tiny chunks.
+      let pos = 0;
+      while (pos < chars.length) {
+        const trim = trimCharRange(chars, pos, Math.min(chars.length, pos + 2));
+        if (trim.end > trim.start) spans.push(trim);
+        pos += 2;
+      }
+    }
+
+    // Break long CJK words into more fragments. The reference effect is built
+    // from short floating pieces rather than one unbroken sentence.
+    const totalVisible = visibleCountOf(text);
+    const targetMin = Math.min(4, Math.max(1, Math.ceil(totalVisible / 1.8)));
+    let guard = 0;
+    while (spans.length < targetMin && guard++ < 8) {
+      let best = -1;
+      let bestLen = 0;
+      for (let i = 0; i < spans.length; i++) {
+        const list = cjkSplittable(chars, spans[i]);
+        if (list && list.length > bestLen) {
+          best = i;
+          bestLen = list.length;
+        }
+      }
+      if (best < 0) break;
+      const span = spans[best];
+      const visiblePositions = [];
+      for (let i = span.start; i < span.end; i++) {
+        if (isVisibleChar(chars[i].c)) visiblePositions.push(i);
+      }
+      const cutAt = visiblePositions[Math.ceil(visiblePositions.length / 2)];
+      // Split before cutAt; trailing whitespace/punctuation stays with the left.
+      const left = { start: span.start, end: cutAt };
+      const right = { start: cutAt, end: span.end };
+      const a = trimCharRange(chars, left.start, left.end);
+      const b = trimCharRange(chars, right.start, right.end);
+      if (a.end > a.start && b.end > b.start) {
+        spans.splice(best, 1, a, b);
+      } else {
+        break;
+      }
+    }
+
+    // Merge the shortest neighbours while there are too many tokens.
+    const limit = Math.max(1, Math.min(MAX_TOKENS, Number(maxTokens) || MAX_TOKENS));
+    guard = 0;
+    while (spans.length > limit && guard++ < 20) {
+      let best = 0;
+      let bestScore = Infinity;
+      for (let i = 0; i < spans.length - 1; i++) {
+        const left = chars.slice(spans[i].start, spans[i].end).map((c) => c.c).join('');
+        const right = chars.slice(spans[i + 1].start, spans[i + 1].end).map((c) => c.c).join('');
+        const score = visibleCountOf(left + right) + (spans[i].end - spans[i].start + spans[i + 1].end - spans[i + 1].start) * 0.01;
+        if (score < bestScore) {
+          bestScore = score;
+          best = i;
+        }
+      }
+      spans[best].end = spans[best + 1].end;
+      spans.splice(best + 1, 1);
+    }
+
+    const tokens = [];
+    for (const span of spans) {
+      const slice = chars.slice(span.start, span.end);
+      const textOfToken = slice.map((c) => c.c).join('').replace(/\s+/g, ' ').trim();
+      if (!textOfToken) continue;
+      const timed = slice.filter((c) => isVisibleChar(c.c));
+      if (!timed.length) continue;
+      tokens.push({
+        start: Math.min(...timed.map((c) => c.start)),
+        end: Math.max(...timed.map((c) => c.end)),
+        text: textOfToken,
+        visibleCount: visibleCountOf(textOfToken),
+        cues: makeCues(timed),
+      });
+    }
+
+    // Rare degenerate case: fall back to the whole line as one token.
+    if (!tokens.length && text.trim()) {
+      const slice = chars.slice();
+      tokens.push({
+        start: Math.min(...slice.map((c) => c.start)),
+        end: Math.max(...slice.map((c) => c.end)),
+        text: text.trim(),
+        visibleCount: visibleCountOf(text),
+        cues: makeCues(slice.filter((c) => isVisibleChar(c.c))),
+      });
+    }
+    return tokens;
+  }
+
+  function prepareLineTokens(line, maxTokens) {
+    const chars = buildCharTimeline(line);
+    return { chars, tokens: tokenizeChars(chars, maxTokens) };
+  }
+
+  function assignRoles(tokens, rng) {
+    for (const token of tokens) {
+      token.isHero = false;
+    }
+    if (!tokens.length) return;
+    let hero = 0;
+    let heroScore = -1;
+    for (let i = 0; i < tokens.length; i++) {
+      const score = tokens[i].visibleCount * 10 + tokens[i].text.length + rng() * 0.5;
+      if (score > heroScore) {
+        heroScore = score;
+        hero = i;
+      }
+    }
+    tokens[hero].isHero = true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Layout engine
+  // ---------------------------------------------------------------------------
+  function measureToken(text, fontPx, weight) {
+    try {
+      measureCtx.font = `${weight} ${fontPx}px ${SANS}`;
+      return Math.max(1, measureCtx.measureText(text).width * 1.035 + 1.5);
+    } catch {
+      return Math.max(1, fontPx * Array.from(text).length * 1.05);
+    }
+  }
+
+  function chooseSplit(tokens, widths, gapBase) {
+    const n = tokens.length;
+    if (n <= 1) return [[0, n - 1]];
+    const total = (a, b) => {
+      let sum = 0;
+      for (let i = a; i <= b; i++) sum += widths[i];
+      sum += gapBase * (b - a);
+      return sum;
+    };
+    let bestK = Math.ceil(n / 2);
+    let bestScore = Infinity;
+    for (let k = 1; k < n; k++) {
+      const left = total(0, k - 1);
+      const right = total(k, n - 1);
+      const score = Math.max(left, right);
+      // Prefer a fairly balanced count when widths are close.
+      const countPenalty = Math.abs(k - n / 2) * 3;
+      if (score + countPenalty < bestScore) {
+        bestScore = score + countPenalty;
+        bestK = k;
+      }
+    }
+    return [
+      [0, bestK - 1],
+      [bestK, n - 1],
+    ];
+  }
+
+  function decorateToken(token, index, rng) {
+    token.z = 1 + Math.floor(rng() * 8);
+    token.dx = (rng() * 2 - 1) * Math.max(26, token.fontPx * 0.38);
+    token.dy = (rng() * 2 - 1) * Math.max(18, token.fontPx * 0.32) + token.fontPx * 0.12;
+    token.spin = (rng() * 2 - 1) * 11;
+    token.inDur = 0.58 + rng() * 0.16;
+    token.inDelay = 0.015 + index * 0.032 + rng() * 0.014;
+    token.bob = -(3.5 + rng() * 5.5);
+    token.wob = (rng() * 2 - 1) * 1.0;
+    token.bobDur = 6.5 + rng() * 5.5;
+    token.bobDelay = -(rng() * 8);
+    return token;
+  }
+
+  function edgeSlotIds(count, rng) {
+    const corners = ['tl', 'tr', 'bl', 'br'];
+    if (count <= 1) return ['tm'];
+    if (count === 2) return ['tl', 'br'];
+    if (count === 3) return ['tl', 'tr', 'bl'];
+    if (count === 4) return corners.slice();
+    if (count === 5) return [...corners, rng() < 0.5 ? 'l' : 'r'];
+    if (count === 6) return [...corners, 'l', 'r'];
+    return [...corners, 'l', 'r', rng() < 0.5 ? 'tm' : 'bm'];
+  }
+
+  /**
+   * Edge mode: build a loose ring of lyric tokens around the window and leave
+   * the middle clear for the album art. Tokens keep their original sentence
+   * order and are placed in reading order: top band left-to-right, then the
+   * middle side band, then the bottom band left-to-right. Slots are no longer
+   * assigned by word width, so the line never reads back-to-front.
+   */
+  function layoutEdgeTokens(tokens, options) {
+    if (!tokens.length) return [];
+    const W = Math.max(1, window.innerWidth);
+    const H = Math.max(1, window.innerHeight);
+    const rng = options.rng;
+    const base = clamp(Math.min(W * 0.075, H * 0.155), 26, 78) * (options.baseScale || 1);
+    const topPad = Math.max(46, H * 0.095);
+    const bottomPad = Math.max(52, H * 0.115);
+    const sidePad = Math.max(34, W * 0.06);
+    const ids = edgeSlotIds(tokens.length, rng);
+    const present = new Set(ids);
+    const topCount = ['tl', 'tm', 'tr'].filter((id) => present.has(id)).length;
+    const bottomCount = ['bl', 'bm', 'br'].filter((id) => present.has(id)).length;
+
+    const slots = ids.map((id) => {
+      const side = id === 'l' || id === 'r';
+      const middle = id === 'tm' || id === 'bm';
+      const rowCount = id[0] === 't' ? topCount : bottomCount;
+      let capW;
+      if (side) capW = W * 0.20;
+      else if (rowCount >= 3) capW = W * (middle ? 0.20 : 0.26);
+      else if (rowCount === 2) capW = W * 0.34;
+      else capW = W * (middle ? 0.55 : 0.40);
+      const band = side ? 1 : id[0] === 't' ? 0 : 2;
+      const readX = side
+        ? id === 'l' ? 0 : 1
+        : id.endsWith('l') ? 0.22 : id.endsWith('r') ? 0.78 : 0.5;
+      return {
+        id,
+        capW,
+        capH: H * (side ? 0.28 : 0.22),
+        band,
+        readX,
+      };
+    });
+    slots.sort((a, b) => a.band - b.band || a.readX - b.readX);
+
+    const entries = tokens.map((token, index) => {
+      const naturalFont = base * token.rel;
+      const rotRad = ((token.rot || 0) * Math.PI) / 180;
+      return {
+        token,
+        index,
+        naturalFont,
+        rotRad,
+        width: measureToken(token.text, naturalFont, token.weight),
+        rotWidthFactor: 1 + 0.55 * Math.abs(Math.tan(rotRad)),
+      };
+    });
+
+    const summary = [];
+    for (let k = 0; k < tokens.length; k++) {
+      const entry = entries[k];
+      const slot = slots[k];
+      const scale = Math.min(
+        1,
+        slot.capW / Math.max(1, entry.width * entry.rotWidthFactor),
+        slot.capH / Math.max(1, entry.naturalFont * 1.12)
+      );
+      const fontPx = Math.max(12, entry.naturalFont * scale);
+      const token = entry.token;
+      const textW = measureToken(token.text, fontPx, token.weight);
+      const textH = fontPx * 1.12;
+      const cos = Math.abs(Math.cos(entry.rotRad));
+      const sin = Math.abs(Math.sin(entry.rotRad));
+      const halfW = (cos * textW + sin * textH) / 2;
+      const halfH = (cos * textH + sin * textW) / 2;
+      let x;
+      let y;
+
+      if (slot.id === 'l') {
+        x = sidePad + halfW;
+        y = H * 0.5 + (rng() * 2 - 1) * H * 0.028;
+      } else if (slot.id === 'r') {
+        x = W - sidePad - halfW;
+        y = H * 0.5 + (rng() * 2 - 1) * H * 0.028;
+      } else {
+        if (slot.id === 'tm' || slot.id === 'bm') x = W * 0.5;
+        else if (slot.id.endsWith('l')) x = W * 0.22;
+        else x = W * 0.78;
+        x = clamp(x, sidePad + halfW, Math.max(sidePad + halfW, W - sidePad - halfW));
+        if (slot.id[0] === 't') {
+          y = topPad + halfH + (rng() * 2 - 1) * H * 0.008;
+        } else {
+          y = H - bottomPad - halfH + (rng() * 2 - 1) * H * 0.008;
+        }
+      }
+
+      token.x = x;
+      token.y = y;
+      token.fontPx = fontPx;
+      token.baseWidth = textW;
+      token.gap = 0;
+      decorateToken(token, entry.index, rng);
+      summary.push(token);
+    }
+    return summary;
+  }
+
+  function computeLayout(tokens, options) {
+    if (!tokens.length) return [];
+    const W = Math.max(1, window.innerWidth);
+    const H = Math.max(1, window.innerHeight);
+    const isMessage = !!options.message;
+    const isEdge = !isMessage && options.lyricLayout === 'edge';
+    const rng = mulberry32(
+      hashString(
+        `${options.seed || ''}|${W}x${H}|${options.baseScale || 1}|${
+          isMessage ? 'm' : isEdge ? 'e' : 'l'
+        }`
+      ) >>> 0
+    );
+
+    const topPad = isMessage ? H * 0.14 : Math.max(44, H * 0.085);
+    const bottomPad = isMessage ? H * 0.38 : Math.max(32, H * 0.075);
+    const sidePad = Math.max(24, W * 0.065);
+    const availW = Math.max(80, W - sidePad * 2);
+    const availH = Math.max(80, H - topPad - bottomPad);
+    const base = clamp(Math.min(W * 0.106, H * 0.205), 32, 108) * (options.baseScale || 1);
+
+    const n = tokens.length;
+    const rows = n <= 3 ? 1 : n === 4 ? 2 : 2;
+
+    for (const token of tokens) {
+      let rel;
+      let weight;
+      let rot;
+      if (token.isHero) {
+        rel = 1.22 + rng() * 0.20;
+        weight = 840 + rng() * 60;
+        rot = (rng() * 2 - 1) * 3.0;
+      } else if (token.visibleCount <= 1) {
+        rel = 0.66 + rng() * 0.16;
+        weight = 600 + rng() * 100;
+        rot = (rng() * 2 - 1) * 6.5;
+      } else if (token.visibleCount === 2) {
+        rel = 0.80 + rng() * 0.16;
+        weight = 690 + rng() * 100;
+        rot = (rng() * 2 - 1) * 6.0;
+      } else {
+        rel = 0.90 + rng() * 0.18;
+        weight = 750 + rng() * 110;
+        rot = (rng() * 2 - 1) * 5.0;
+      }
+      token.rel = rel;
+      token.weight = Math.round(clamp(weight, 500, 900));
+      token.rot = rot;
+    }
+
+    if (isEdge) {
+      return layoutEdgeTokens(tokens, { rng, baseScale: options.baseScale || 1 });
+    }
+
+    const widths = tokens.map((token) => measureToken(token.text, base * token.rel, token.weight));
+    const gapBase = base * 0.20;
+    let groups;
+    let rowCount;
+
+    if (rows === 1) {
+      rowCount = 1;
+      groups = [[0, n - 1]];
+    } else {
+      // Four short pieces can look great in one generous row. Long lines use two.
+      let oneRowFit = 1;
+      if (n === 4) {
+        const sum = widths.reduce((a, b) => a + b, 0) + gapBase * 3;
+        oneRowFit = availW / Math.max(1, sum);
+      }
+      if (n === 4 && oneRowFit >= 0.97) {
+        rowCount = 1;
+        groups = [[0, n - 1]];
+      } else {
+        rowCount = 2;
+        groups = chooseSplit(tokens, widths, gapBase);
+      }
+    }
+
+    const groupWidth = (group) => {
+      let sum = 0;
+      for (let i = group[0]; i <= group[1]; i++) sum += widths[i];
+      return sum + gapBase * (group[1] - group[0]);
+    };
+
+    let fit = 1;
+    for (const group of groups) fit = Math.min(fit, availW / Math.max(1, groupWidth(group)));
+    const maxRel = Math.max(...tokens.map((t) => t.rel));
+    const heightBudget = availH * (rowCount === 1 ? 0.56 : 0.45);
+    const heightFit = heightBudget / Math.max(1, base * maxRel * 1.12);
+    fit = Math.min(fit, heightFit, 1);
+    const scale = Math.max(0.18, fit * 0.985);
+
+    const summary = [];
+    for (let gi = 0; gi < groups.length; gi++) {
+      const group = groups[gi];
+      const gap = Math.max(4, base * scale * 0.20);
+      const widthsActual = [];
+      for (let i = group[0]; i <= group[1]; i++) widthsActual.push(widths[i] * scale);
+      const sumWidths = widthsActual.reduce((a, b) => a + b, 0);
+      const totalWidth = sumWidths + gap * (widthsActual.length - 1);
+      const rawLeft = (W - totalWidth) / 2;
+      let offset;
+      if (rowCount === 1) {
+        offset = (rng() * 2 - 1) * W * 0.018;
+      } else {
+        offset = (gi === 0 ? -1 : 1) * W * (0.014 + rng() * 0.022);
+      }
+      let left = clamp(rawLeft + offset, sidePad * 0.55, Math.max(sidePad * 0.55, W - sidePad * 0.55 - totalWidth));
+      const rowBaseY =
+        rowCount === 1
+          ? topPad + availH * 0.5
+          : topPad + availH * (gi === 0 ? 0.29 : 0.71);
+      const jitterRange =
+        rowCount === 1
+          ? Math.min(availH * 0.075, base * scale * 0.16)
+          : Math.min(availH * 0.034, base * scale * 0.08);
+      let cursor = left;
+      for (let i = group[0]; i <= group[1]; i++) {
+        const token = tokens[i];
+        const w = widths[i] * scale;
+        const x = cursor + w / 2;
+        cursor += w + gap;
+        const y = rowBaseY + (rng() * 2 - 1) * jitterRange;
+        const cy = clamp(y, topPad + base * scale * 0.18, H - bottomPad - base * scale * 0.18);
+        token.x = x;
+        token.y = cy;
+        token.fontPx = Math.max(12, base * scale * token.rel);
+        token.baseWidth = widths[i] * scale;
+        token.gap = gap;
+        decorateToken(token, i, rng);
+        summary.push(token);
+      }
+    }
+    return summary;
+  }
+
+  // ---------------------------------------------------------------------------
+  // DOM token creation
+  // ---------------------------------------------------------------------------
+  function retireTokens() {
+    const list = ui.tokens;
+    ui.tokens = [];
+    for (const tok of list) {
+      if (!tok.el || !tok.el.isConnected) continue;
+      // Line changes remove the old words immediately. Letting two lyrics lines
+      // overlap for half a second creates ghost stems at the edges of the new
+      // line (and makes line changes feel late).
+      tok.el.remove();
+    }
+  }
+
+  function removeMessageSub() {
+    const old = lyricsLayer.querySelectorAll('.message-sub');
+    old.forEach((el) => el.remove());
+  }
+
+  function makeTokenElement(token, schedule, instant) {
+    const el = document.createElement('span');
+    el.className = 'token';
+    if (token.isHero) el.classList.add('is-hero');
+    if (instant) el.classList.add('is-instant');
+
+    const style = el.style;
+    style.left = `${token.x.toFixed(2)}px`;
+    style.top = `${token.y.toFixed(2)}px`;
+    style.setProperty('--fs', `${token.fontPx.toFixed(2)}px`);
+    style.setProperty('--fw', String(token.weight));
+    style.setProperty('--rot', `${token.rot.toFixed(2)}deg`);
+    style.setProperty('--z', String(token.z));
+    style.setProperty('--dx', `${token.dx.toFixed(2)}px`);
+    style.setProperty('--dy', `${token.dy.toFixed(2)}px`);
+    style.setProperty('--spin', `${token.spin.toFixed(2)}deg`);
+    style.setProperty('--in-dur', `${token.inDur.toFixed(3)}s`);
+    style.setProperty('--in-delay', `${(token.inDelay + schedule).toFixed(3)}s`);
+    style.setProperty('--bob', `${token.bob.toFixed(2)}px`);
+    style.setProperty('--wob', `${token.wob.toFixed(2)}deg`);
+    style.setProperty('--bob-dur', `${token.bobDur.toFixed(2)}s`);
+    style.setProperty('--bob-delay', `${token.bobDelay.toFixed(2)}s`);
+    style.setProperty('--p', '0%');
+    const sign = token.rot >= 0 ? 1 : -1;
+    style.setProperty('--out-x', `${(sign * (14 + Math.abs(token.rot) * 4)).toFixed(1)}px`);
+    style.setProperty('--out-y', `${(-18 - Math.abs(token.rot) * 1.8).toFixed(1)}px`);
+    style.setProperty('--out-spin', `${(sign * 6).toFixed(1)}deg`);
+
+    const floatEl = document.createElement('span');
+    floatEl.className = 'token-float';
+
+    const textEl = document.createElement('span');
+    textEl.className = 'token-text';
+
+    const baseEl = document.createElement('span');
+    baseEl.className = 'txt base';
+    baseEl.textContent = token.text;
+
+    const fillEl = document.createElement('span');
+    fillEl.className = 'txt fill';
+    fillEl.setAttribute('aria-hidden', 'true');
+    fillEl.textContent = token.text;
+
+    textEl.appendChild(baseEl);
+    textEl.appendChild(fillEl);
+    floatEl.appendChild(textEl);
+    el.appendChild(floatEl);
+    el.setAttribute('aria-label', token.text);
+
+    return { ...token, el, floatEl, textEl, baseEl, fillEl, active: false };
+  }
+
+  function setWaiting(waiting) {
+    ui.waiting = !!waiting;
+    lyricsLayer.classList.toggle('is-waiting', !!waiting);
+  }
+
+  function applyWaitingToCurrentTokens() {
+    if (ui.mode !== 'ready') return;
+    setWaiting(ui.lineMode === 'waiting');
+  }
+
+  function renderLine(lineIndex, line, lineMode, options = {}) {
+    const instant = !!options.instant;
+    retireTokens();
+    removeMessageSub();
+    ui.mode = 'ready';
+    ui.messageKey = '';
+    ui.messagePrimary = '';
+    ui.messageSecondary = '';
+    ui.lineIndex = lineIndex;
+    ui.lineMode = lineMode;
+    ui.lines = ui.lines || [];
+    ui.tokens = [];
+    setWaiting(lineMode === 'waiting');
+
+    const prepared = prepareLineTokens(line, MAX_TOKENS);
+    if (!prepared.tokens.length) {
+      ui.tokens = [];
+      return;
+    }
+    const rng = mulberry32(hashString(`${line.text}|roles|${line.start}`) >>> 0);
+    assignRoles(prepared.tokens, rng);
+    const laidOut = computeLayout(prepared.tokens, {
+      seed: `${line.text}|${line.start}`,
+      baseScale: 1,
+      message: false,
+      lyricLayout: ui.lyricLayout,
+    });
+    for (const token of laidOut) {
+      const built = makeTokenElement(token, 0, instant);
+      ui.tokens.push(built);
+      lyricsLayer.appendChild(built.el);
+    }
+    updateKaraoke(lyricPosition(), true);
+  }
+
+  function renderMessage(primary, secondary, options = {}) {
+    const instant = !!options.instant;
+    retireTokens();
+    removeMessageSub();
+    ui.mode = 'message';
+    ui.lineIndex = -2;
+    ui.lineMode = 'message';
+    ui.lines = [];
+    ui.tokens = [];
+    setWaiting(false);
+    ui.messagePrimary = primary;
+    ui.messageSecondary = secondary || '';
+
+    const pseudo = { text: primary, start: 0, end: 1 };
+    const prepared = prepareLineTokens(pseudo, 5);
+    if (prepared.tokens.length) {
+      const rng = mulberry32(hashString(`message|${primary}`) >>> 0);
+      assignRoles(prepared.tokens, rng);
+      const laidOut = computeLayout(prepared.tokens, {
+        seed: `message|${primary}`,
+        baseScale: 0.95,
+        message: true,
+      });
+      for (const token of laidOut) {
+        const built = makeTokenElement(token, 0, instant);
+        ui.tokens.push(built);
+        lyricsLayer.appendChild(built.el);
+      }
+    }
+
+    if (secondary) {
+      const sub = document.createElement('div');
+      sub.className = 'message-sub';
+      if (instant) sub.classList.add('is-instant');
+      sub.textContent = secondary;
+      const W = window.innerWidth;
+      const H = window.innerHeight;
+      sub.style.setProperty('--sub-y', `${(H * 0.77).toFixed(1)}px`);
+      sub.style.setProperty('--sub-fs', `${clamp(Math.min(W * 0.023, H * 0.034), 14, 24).toFixed(1)}px`);
+      lyricsLayer.appendChild(sub);
+    }
+  }
+
+  function showMessage(primary, secondary) {
+    const key = `${primary}|${secondary || ''}`;
+    if (ui.mode === 'message' && ui.messageKey === key) return;
+    ui.messageKey = key;
+    renderMessage(primary, secondary || '', { instant: false });
+  }
+
+  function activeLineIndexAt(position) {
+    let active = -1;
+    for (let i = 0; i < ui.lines.length; i++) {
+      if (ui.lines[i].start <= position) active = i;
+      else break;
+    }
+    return active;
+  }
+
+  function lyricPosition() {
+    return ui.localPos + LYRIC_DISPLAY_LEAD_MS;
+  }
+
+  function tokenProgressAt(token, position) {
+    const cues = token.cues;
+    if (!Array.isArray(cues) || !cues.length) {
+      return clamp((position - token.start) / Math.max(1, token.end - token.start), 0, 1);
+    }
+    let total = 0;
+    let done = 0;
+    for (const cue of cues) {
+      total += cue.weight;
+      if (position >= cue.end) {
+        done += cue.weight;
+      } else if (position > cue.start) {
+        done += cue.weight * clamp((position - cue.start) / Math.max(1, cue.end - cue.start), 0, 1);
+      }
+    }
+    return total > 0 ? clamp(done / total, 0, 1) : 0;
+  }
+
+  function updateKaraoke(position, force = false) {
+    for (const tok of ui.tokens) {
+      if (!tok.el) continue;
+      if (ui.lineMode !== 'active') {
+        if (tok.active || force) {
+          tok.el.classList.remove('is-active');
+          tok.active = false;
+        }
+        continue;
+      }
+      const isActive = position >= tok.start && position < tok.end;
+      if (isActive) {
+        if (!tok.active) {
+          tok.active = true;
+          tok.el.classList.add('is-active');
+        }
+        // KRC carries a separate timestamp for every word/character. Use those
+        // cues instead of one linear sweep across the whole token, so the colour
+        // arrives on the exact syllable (including pauses inside a token).
+        const p = tokenProgressAt(tok, position);
+        tok.textEl.style.setProperty('--p', `${(p * 100).toFixed(2)}%`);
+      } else {
+        if (tok.active) {
+          tok.active = false;
+          tok.el.classList.remove('is-active');
+        }
+      }
+    }
+    // With a stale/no active token, 'is-waiting' must not remain during play.
+  }
+
+  function syncLyricsToPosition() {
+    if (ui.mode !== 'ready' || !ui.lines.length) return;
+    const position = lyricPosition();
+    const active = activeLineIndexAt(position);
+    const display = active >= 0 ? active : 0;
+    const mode = active >= 0 ? 'active' : 'waiting';
+    if (display !== ui.lineIndex) {
+      const line = ui.lines[display];
+      if (line) renderLine(display, line, mode, { instant: false });
+      return;
+    }
+    if (mode !== ui.lineMode) {
+      ui.lineMode = mode;
+      setWaiting(mode === 'waiting');
+    }
+    updateKaraoke(position);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Status messages and player/lyrics event handling
+  // ---------------------------------------------------------------------------
+  function showIdleMessage(player) {
+    if (player && player.connectionError) {
+      showMessage('无法读取酷狗播放状态', '请确认酷狗音乐已经打开；仍然不行时请重新启动浮词');
+    } else {
+      showMessage('打开酷狗音乐', '播放后，歌词会在这里流动');
+    }
+  }
+
+  function handlePlayer(nextPlayer, options = {}) {
+    if (!nextPlayer) return;
+    const prev = ui.player;
+    const now = performance.now();
+    const newSong = !prev || prev.songKey !== nextPlayer.songKey;
+
+    if (nextPlayer.coverDataUrl) {
+      setCoverImage(nextPlayer.coverDataUrl);
+    } else if (nextPlayer.hasCover === false) {
+      hideCover();
+    }
+
+    ui.player = nextPlayer;
+    ui.playing = nextPlayer.status === 'playing';
+
+    if (newSong) {
+      ui.localPos = Number(nextPlayer.positionMs) || 0;
+      ui.lineIndex = -2;
+      ui.lineMode = '';
+      ui.lines = [];
+      if (nextPlayer.songKey && nextPlayer.songKey !== ui.lyricsForSong) {
+        ui.lyricsForSong = '';
+      }
+      if (!nextPlayer.songKey) {
+        ui.lyricsForSong = '';
+      }
+    } else if (prev.status !== nextPlayer.status) {
+      ui.localPos = Number(nextPlayer.positionMs) || 0;
+    } else if (nextPlayer.status === 'playing') {
+      const drift = (Number(nextPlayer.positionMs) || 0) - ui.localPos;
+      if (Math.abs(drift) > 280) {
+        ui.localPos = Number(nextPlayer.positionMs) || 0;
+      } else if (Math.abs(drift) > 10) {
+        ui.localPos += drift * 0.55;
+      }
+    } else {
+      ui.localPos = Number(nextPlayer.positionMs) || 0;
+    }
+
+    document.body.classList.toggle('is-idle', nextPlayer.status === 'idle');
+    document.body.classList.toggle('is-playing', nextPlayer.status === 'playing');
+    document.body.classList.toggle('is-paused', nextPlayer.status === 'paused');
+
+    if (nextPlayer.status === 'idle') {
+      ui.pendingLyrics = null;
+      showIdleMessage(nextPlayer);
+      return;
+    }
+
+    if (newSong) {
+      if (ui.pendingLyrics && ui.pendingLyrics.songKey === nextPlayer.songKey) {
+        const pending = ui.pendingLyrics;
+        applyLyricsEvent(pending, { fromPending: true });
+      } else if (ui.lyricsForSong !== nextPlayer.songKey) {
+        showMessage('正在寻找歌词', '');
+      }
+    }
+
+    // A queued lyrics event for this song can be consumed now that the player
+    // metadata is known.
+    if (ui.pendingLyrics && ui.pendingLyrics.songKey && ui.pendingLyrics.songKey === nextPlayer.songKey) {
+      const pending = ui.pendingLyrics;
+      applyLyricsEvent(pending, { fromPending: true });
+    }
+
+    if (ui.mode === 'ready' && nextPlayer.songKey === ui.lyricsForSong) {
+      syncLyricsToPosition();
+    }
+  }
+
+  function applyLyricsEvent(lyrics, options = {}) {
+    if (!lyrics) return;
+    const player = ui.player;
+    ui.lyrics = lyrics;
+    ui.pendingLyrics = null;
+
+    if (lyrics.status === 'ready' && lyrics.lines && lyrics.lines.length) {
+      if (player && player.status === 'idle') return;
+      if (player && player.songKey && lyrics.songKey !== player.songKey) return;
+      ui.lyricsForSong = lyrics.songKey;
+      ui.lines = lyrics.lines;
+      ui.localPos = ui.localPos || 0;
+      ui.lineIndex = -2;
+      retireTokens();
+      removeMessageSub();
+      ui.mode = 'ready';
+      ui.messageKey = '';
+      ui.messagePrimary = '';
+      ui.messageSecondary = '';
+      setWaiting(false);
+      syncLyricsToPosition();
+      return;
+    }
+
+    if (player && player.songKey && lyrics.songKey && lyrics.songKey !== player.songKey) return;
+
+    if (lyrics.status === 'loading') {
+      if (player && player.status === 'idle') return;
+      ui.lines = [];
+      ui.lineIndex = -2;
+      showMessage('正在寻找歌词', '');
+      return;
+    }
+    if (lyrics.status === 'none') {
+      if (player && player.status === 'idle') return;
+      ui.lines = [];
+      ui.lineIndex = -2;
+      showMessage('这首歌暂时没有同步歌词', '先听一会儿旋律吧');
+      return;
+    }
+    if (lyrics.status === 'error') {
+      if (player && player.status === 'idle') return;
+      ui.lines = [];
+      ui.lineIndex = -2;
+      showMessage('歌词走丢了', '稍后会自动重试');
+      return;
+    }
+    if (lyrics.status === 'idle') {
+      ui.lines = [];
+      ui.lineIndex = -2;
+      if (player && player.status === 'idle') showIdleMessage(player);
+    }
+  }
+
+  function handleLyrics(nextLyrics) {
+    if (!nextLyrics) return;
+    const player = ui.player;
+    if (!player) {
+      if (nextLyrics.songKey) ui.pendingLyrics = nextLyrics;
+      else if (nextLyrics.status === 'idle') {
+        // Nothing to show until the player arrives.
+      }
+      return;
+    }
+    if (player.songKey && nextLyrics.songKey && nextLyrics.songKey !== player.songKey) {
+      ui.pendingLyrics = nextLyrics;
+      return;
+    }
+    if (player.songKey && !nextLyrics.songKey) {
+      // An idle/stale lyrics event from the previous song. The player state is
+      // authoritative until its matching event arrives.
+      return;
+    }
+    if (!player.songKey && nextLyrics.songKey) {
+      ui.pendingLyrics = nextLyrics;
+      return;
+    }
+    applyLyricsEvent(nextLyrics);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Artwork, cross-fade, and colour extraction
+  // ---------------------------------------------------------------------------
+  function applyCoverPan() {
+    if (!coverStage) return;
+    coverStage.style.setProperty('--cover-pan-x', `${ui.coverPanX}%`);
+    coverStage.style.setProperty('--cover-pan-y', `${ui.coverPanY}%`);
+  }
+
+  function setCoverPan(x, y) {
+    const nextX = Number(x);
+    const nextY = Number(y);
+    ui.coverPanX = clamp(Number.isFinite(nextX) ? nextX : COVER_PAN_DEFAULT, 0, 100);
+    ui.coverPanY = clamp(Number.isFinite(nextY) ? nextY : COVER_PAN_DEFAULT, 0, 100);
+    applyCoverPan();
+  }
+
+  function coverPanOverflow() {
+    const img = coverImgs[ui.coverIndex];
+    if (!img || !img.naturalWidth || !img.naturalHeight) return { x: 0, y: 0 };
+    const boxWidth = img.clientWidth;
+    const boxHeight = img.clientHeight;
+    if (!boxWidth || !boxHeight) return { x: 0, y: 0 };
+    // .cover-img is inset by 5% on every side. object-fit: cover guarantees
+    // the image fills that larger box; panning only moves within this overflow,
+    // so the visible window can never leave the original picture.
+    const scale = Math.max(boxWidth / img.naturalWidth, boxHeight / img.naturalHeight);
+    return {
+      x: Math.max(0, img.naturalWidth * scale - boxWidth),
+      y: Math.max(0, img.naturalHeight * scale - boxHeight),
+    };
+  }
+
+  function cancelCoverPress() {
+    const press = ui.coverPress;
+    if (!press) return;
+    ui.coverPress = null;
+    if (press.timer) {
+      clearTimeout(press.timer);
+      press.timer = 0;
+    }
+    document.body.classList.remove('is-cover-panning');
+    if (Number.isFinite(press.pointerId)) {
+      try { appEl.releasePointerCapture(press.pointerId); } catch { /* already released */ }
+    }
+    if (press.panning || press.moved) {
+      ui.ignoreLayoutClickUntil = performance.now() + 400;
+    }
+  }
+
+  function resetCoverPan() {
+    cancelCoverPress();
+    ui.coverPanX = COVER_PAN_DEFAULT;
+    ui.coverPanY = COVER_PAN_DEFAULT;
+    applyCoverPan();
+  }
+
+  function onCoverPointerDown(event) {
+    if (event.button !== 0 || event.isPrimary === false) return;
+    if (event.pointerType && event.pointerType !== 'mouse') return;
+    if (event.target && event.target.closest && event.target.closest('.window-drag')) return;
+    if (ui.coverPress) cancelCoverPress();
+
+    const press = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      lastX: event.clientX,
+      lastY: event.clientY,
+      moved: false,
+      panning: false,
+      overflow: { x: 0, y: 0 },
+      startPanX: ui.coverPanX,
+      startPanY: ui.coverPanY,
+      timer: 0,
+    };
+    ui.coverPress = press;
+    try { appEl.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+
+    press.timer = setTimeout(() => {
+      if (ui.coverPress !== press) return;
+      press.timer = 0;
+      press.panning = true;
+      press.overflow = coverPanOverflow();
+      press.startPanX = ui.coverPanX;
+      press.startPanY = ui.coverPanY;
+      press.startX = press.lastX;
+      press.startY = press.lastY;
+      document.body.classList.add('is-cover-panning');
+    }, COVER_PAN_LONG_PRESS_MS);
+  }
+
+  function onCoverPointerMove(event) {
+    const press = ui.coverPress;
+    if (!press || event.pointerId !== press.pointerId) return;
+    press.lastX = event.clientX;
+    press.lastY = event.clientY;
+    const dx = event.clientX - press.startX;
+    const dy = event.clientY - press.startY;
+
+    if (!press.panning) {
+      if (Math.hypot(dx, dy) > COVER_PAN_MOVE_TOLERANCE) {
+        press.moved = true;
+        if (press.timer) {
+          clearTimeout(press.timer);
+          press.timer = 0;
+        }
+      }
+      return;
+    }
+
+    event.preventDefault();
+    const nextX =
+      press.overflow.x > 0
+        ? clamp(press.startPanX - (dx / press.overflow.x) * 100, 0, 100)
+        : COVER_PAN_DEFAULT;
+    const nextY =
+      press.overflow.y > 0
+        ? clamp(press.startPanY - (dy / press.overflow.y) * 100, 0, 100)
+        : COVER_PAN_DEFAULT;
+    setCoverPan(nextX, nextY);
+  }
+
+  function finishCoverPress(event) {
+    const press = ui.coverPress;
+    if (!press || (event && event.pointerId !== press.pointerId)) return;
+    cancelCoverPress();
+  }
+
+  function setCoverImage(dataUrl) {
+    if (!dataUrl || dataUrl === ui.coverUrl) return;
+    const nextIndex = 1 - ui.coverIndex;
+    const next = coverImgs[nextIndex];
+    const current = coverImgs[ui.coverIndex];
+    const token = ++ui.coverToken;
+    next.onload = () => {
+      if (token !== ui.coverToken) return;
+      resetCoverPan();
+      next.classList.add('is-visible');
+      current.classList.remove('is-visible');
+      ui.coverIndex = nextIndex;
+      ui.coverUrl = dataUrl;
+      document.body.classList.remove('no-cover');
+      extractPalette(dataUrl, token);
+    };
+    next.onerror = () => {
+      if (token === ui.coverToken) {
+        ui.coverUrl = '';
+        next.removeAttribute('src');
+      }
+    };
+    next.src = dataUrl;
+  }
+
+  function hideCover() {
+    ui.coverToken++;
+    ui.coverUrl = '';
+    coverImgs.forEach((img) => img.classList.remove('is-visible'));
+    resetCoverPan();
+    document.body.classList.add('no-cover');
+  }
+
+  function rgbToHsl(r, g, b) {
+    r /= 255;
+    g /= 255;
+    b /= 255;
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    let h = 0;
+    let s = 0;
+    const l = (max + min) / 2;
+    if (max !== min) {
+      const d = max - min;
+      s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+      switch (max) {
+        case r:
+          h = (g - b) / d + (g < b ? 6 : 0);
+          break;
+        case g:
+          h = (b - r) / d + 2;
+          break;
+        default:
+          h = (r - g) / d + 4;
+      }
+      h *= 60;
+    }
+    return { h, s, l };
+  }
+
+  function hslToHex(h, s, l) {
+    h = ((h % 360) + 360) % 360;
+    s = clamp(s, 0, 1);
+    l = clamp(l, 0, 1);
+    const c = (1 - Math.abs(2 * l - 1)) * s;
+    const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+    const m = l - c / 2;
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    if (h < 60) [r, g, b] = [c, x, 0];
+    else if (h < 120) [r, g, b] = [x, c, 0];
+    else if (h < 180) [r, g, b] = [0, c, x];
+    else if (h < 240) [r, g, b] = [0, x, c];
+    else if (h < 300) [r, g, b] = [x, 0, c];
+    else [r, g, b] = [c, 0, x];
+    const to = (v) =>
+      Math.round((v + m) * 255)
+        .toString(16)
+        .padStart(2, '0');
+    return `#${to(r)}${to(g)}${to(b)}`;
+  }
+
+  function hexToRgb(hex) {
+    const m = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
+    if (!m) return DEFAULT_ACCENT_RGB;
+    return `${parseInt(m[1], 16)}, ${parseInt(m[2], 16)}, ${parseInt(m[3], 16)}`;
+  }
+
+  function setAccent(hex) {
+    document.documentElement.style.setProperty('--accent', hex);
+    document.documentElement.style.setProperty('--accent-rgb', hexToRgb(hex));
+  }
+
+  function extractPalette(dataUrl, token) {
+    const myToken = ++ui.paletteToken;
+    const img = new Image();
+    img.onload = () => {
+      if (myToken !== ui.paletteToken || token !== ui.coverToken) return;
+      try {
+        const size = 44;
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(img, 0, 0, size, size);
+        const pixels = ctx.getImageData(0, 0, size, size).data;
+        const buckets = new Map();
+        for (let i = 0; i < pixels.length; i += 4) {
+          const a = pixels[i + 3];
+          if (a < 140) continue;
+          const r = pixels[i];
+          const g = pixels[i + 1];
+          const b = pixels[i + 2];
+          const hsl = rgbToHsl(r, g, b);
+          if (hsl.s < 0.22 || hsl.l < 0.12 || hsl.l > 0.88) continue;
+          const score = hsl.s * 0.7 + (1 - Math.abs(hsl.l - 0.5) * 2) * 0.3;
+          if (score <= 0.16) continue;
+          const bucketIndex = Math.floor(hsl.h / 15) % 24;
+          let bucket = buckets.get(bucketIndex);
+          if (!bucket) {
+            bucket = { score: 0, h: hsl.h, s: hsl.s, l: hsl.l, w: 0 };
+            buckets.set(bucketIndex, bucket);
+          }
+          bucket.score += score;
+          bucket.w += 1;
+          bucket.h += (hsl.h - bucket.h) * 0.15;
+          bucket.s += (hsl.s - bucket.s) * 0.15;
+          bucket.l += (hsl.l - bucket.l) * 0.15;
+        }
+        let best = null;
+        for (const bucket of buckets.values()) {
+          if (!best || bucket.score > best.score) best = bucket;
+        }
+        if (!best) {
+          setAccent(DEFAULT_ACCENT);
+          return;
+        }
+
+        // Prefer a secondary colour that sits opposite the cover's dominant
+        // hue: the accent then pops instead of melting into the background.
+        // If the artwork is monochromatic, its own colour wins.
+        const hueDistance = (a, b) => {
+          const d = Math.abs(a - b) % 360;
+          return d > 180 ? 360 - d : d;
+        };
+        let chosen = best;
+        let alternative = null;
+        for (const bucket of buckets.values()) {
+          if (bucket === best) continue;
+          if (hueDistance(bucket.h, best.h) < 62) continue;
+          if (bucket.score < best.score * 0.20) continue;
+          if (!alternative || bucket.score > alternative.score) alternative = bucket;
+        }
+        if (alternative) chosen = alternative;
+
+        const accent = hslToHex(
+          chosen.h,
+          clamp(chosen.s * 1.22, 0.58, 0.88),
+          clamp(0.67 + (chosen.l - 0.5) * 0.10, 0.62, 0.73)
+        );
+        setAccent(accent);
+      } catch {
+        setAccent(DEFAULT_ACCENT);
+      }
+    };
+    img.onerror = () => {};
+    img.src = dataUrl;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Animation loop and resizing
+  // ---------------------------------------------------------------------------
+  function frame(now) {
+    const dt = clamp(now - ui.lastFramePerf, 0, 500);
+    ui.lastFramePerf = now;
+    if (ui.playing) ui.localPos += dt;
+    if (ui.mode === 'ready') syncLyricsToPosition();
+    requestAnimationFrame(frame);
+  }
+
+  let resizeTimer = null;
+  let readyFonts = false;
+
+  function reflow(instant) {
+    if (!readyFonts) return;
+    if (ui.mode === 'ready' && ui.lines && ui.lines.length) {
+      const position = lyricPosition();
+      const active = activeLineIndexAt(position);
+      const display = active >= 0 ? active : 0;
+      const mode = active >= 0 ? 'active' : 'waiting';
+      const line = ui.lines[display];
+      if (line) renderLine(display, line, mode, { instant: true });
+    } else if (ui.mode === 'message' && ui.messagePrimary) {
+      renderMessage(ui.messagePrimary, ui.messageSecondary, { instant: true });
+    }
+  }
+
+  function onResize() {
+    if (resizeTimer) clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      resizeTimer = null;
+      reflow(true);
+    }, 140);
+  }
+
+  const BACKDROP_PRESETS = new Set(['sharp', 'soft', 'hazy']);
+  const LAYOUT_PRESETS = new Set(['center', 'edge']);
+
+  function applySettings(settings) {
+    if (!settings) return;
+    if (BACKDROP_PRESETS.has(settings.backdrop)) {
+      document.body.dataset.backdrop = settings.backdrop;
+    }
+    if (LAYOUT_PRESETS.has(settings.lyricLayout)) {
+      const changed = settings.lyricLayout !== ui.lyricLayout;
+      ui.lyricLayout = settings.lyricLayout;
+      document.body.dataset.lyricLayout = settings.lyricLayout;
+      if (changed && ui.mode !== 'boot' && readyFonts) reflow(true);
+    }
+  }
+
+  function lyricsEquivalent(current, next) {
+    if (current === next) return true;
+    if (!current || !next) return false;
+    if (current.songKey !== next.songKey || current.status !== next.status) return false;
+    if ((current.message || '') !== (next.message || '')) return false;
+    const a = current.lines || [];
+    const b = next.lines || [];
+    if (a.length !== b.length) return false;
+    if (!a.length) return true;
+    if (a[0].text !== b[0].text || a[0].start !== b[0].start) return false;
+    return (
+      a[a.length - 1].end === b[b.length - 1].end &&
+      a[a.length - 1].text === b[b.length - 1].text
+    );
+  }
+
+  function applyBootState(boot) {
+    if (!boot) return;
+    if (boot.settings) applySettings(boot.settings);
+    if (boot.window) applyWindowState(boot.window);
+    if (boot.player) handlePlayer(boot.player);
+    // Do not rebuild the same lyrics on every focus; that would replay the
+    // line's entrance animation. Only apply them when they actually differ,
+    // and never replace loaded lyrics for this song with a stale loading state.
+    if (boot.lyrics) {
+      const sameSong = !!(ui.lyrics && boot.lyrics.songKey &&
+        ui.lyrics.songKey === boot.lyrics.songKey);
+      const staleLoading = sameSong && ui.lyrics.status === 'ready' && boot.lyrics.status !== 'ready';
+      if (!staleLoading && !lyricsEquivalent(ui.lyrics, boot.lyrics)) {
+        handleLyrics(boot.lyrics);
+      }
+    }
+  }
+
+  function refreshFromMain() {
+    if (!ui.bootstrapped || !window.lyricWindow) return;
+    if (typeof window.lyricWindow.getInitialState !== 'function') return;
+    const seq = ++ui.refreshSeq;
+    window.lyricWindow
+      .getInitialState()
+      .then((boot) => {
+        if (!boot || seq !== ui.refreshSeq) return;
+        applyBootState(boot);
+      })
+      .catch(() => {});
+  }
+
+  function applyWindowState(state) {
+    const maximized = !!(state && state.maximized);
+    const fullscreen = !!(state && state.fullscreen);
+    document.body.classList.toggle('is-maximized', maximized);
+    document.body.classList.toggle('is-fullscreen', fullscreen);
+  }
+
+  function wireIpc() {
+    if (!window.lyricWindow) return;
+    window.lyricWindow.onPlayer(handlePlayer);
+    window.lyricWindow.onLyrics(handleLyrics);
+    if (typeof window.lyricWindow.onSettings === 'function') {
+      window.lyricWindow.onSettings(applySettings);
+    }
+    if (typeof window.lyricWindow.onWindowState === 'function') {
+      window.lyricWindow.onWindowState(applyWindowState);
+    }
+    window.lyricWindow
+      .getInitialState()
+      .then((boot) => {
+        ui.bootstrapped = true;
+        applyBootState(boot);
+      })
+      .catch(() => {});
+  }
+
+  function init() {
+    document.body.classList.add('is-idle');
+    document.body.dataset.lyricLayout = ui.lyricLayout;
+    ui.windowActive = document.hasFocus();
+    showMessage('打开酷狗音乐', '播放后，歌词会在这里流动');
+    applyCoverPan();
+    wireIpc();
+    window.addEventListener('resize', onResize);
+    window.addEventListener('focus', () => {
+      // Clicking an inactive window is a focus gesture, not a layout toggle.
+      if (!ui.windowActive) ui.ignoreLayoutClickUntil = performance.now() + 280;
+      ui.windowActive = true;
+      refreshFromMain();
+    });
+    window.addEventListener('blur', () => {
+      ui.windowActive = false;
+      cancelCoverPress();
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) refreshFromMain();
+    });
+    appEl.addEventListener('pointerdown', onCoverPointerDown);
+    appEl.addEventListener('lostpointercapture', finishCoverPress);
+    window.addEventListener('pointermove', onCoverPointerMove, { passive: false });
+    window.addEventListener('pointerup', finishCoverPress);
+    window.addEventListener('pointercancel', finishCoverPress);
+    appEl.addEventListener('click', (event) => {
+      if (event.button !== 0) return;
+      if (
+        !document.body.classList.contains('is-maximized') &&
+        !document.body.classList.contains('is-fullscreen')
+      ) {
+        return;
+      }
+      if (!ui.windowActive) return;
+      if (performance.now() < ui.ignoreLayoutClickUntil) return;
+      if (window.lyricWindow && typeof window.lyricWindow.toggleLayout === 'function') {
+        window.lyricWindow.toggleLayout();
+      }
+    });
+    document.addEventListener('contextmenu', (event) => {
+      event.preventDefault();
+      if (window.lyricWindow && typeof window.lyricWindow.showWindowMenu === 'function') {
+        window.lyricWindow.showWindowMenu();
+      }
+    });
+    document.fonts.ready
+      .then(() => {
+        readyFonts = true;
+        if (ui.mode !== 'boot') reflow(true);
+      })
+      .catch(() => {
+        readyFonts = true;
+      });
+    ui.lastFramePerf = performance.now();
+    requestAnimationFrame(frame);
+  }
+
+  init();
+})();

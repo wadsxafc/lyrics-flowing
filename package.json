@@ -1,0 +1,17 @@
+{
+  "name": "fici-lyric-window",
+  "productName": "浮词",
+  "version": "1.0.12",
+  "license": "MIT",
+  "private": true,
+  "description": "酷狗音乐桌面歌词窗：专辑封面背景 + 动态歌词",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "demo": "electron . --demo",
+    "test": "node --test tests/"
+  },
+  "devDependencies": {
+    "electron": "^37.10.3"
+  }
+}

@@ -1,0 +1,348 @@
+:root {
+  --ink: #f7f2e7;
+  --ink-soft: rgba(247, 242, 231, 0.72);
+  --accent: #ffd66b;
+  --accent-rgb: 255, 214, 107;
+  --font-sans: "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif;
+  --titlebar-h: 36px;
+  --cover-blur: clamp(5px, 0.55vw, 18px);
+  --cover-brightness: 0.60;
+  --cover-saturation: 1.14;
+  --cover-pan-x: 50%;
+  --cover-pan-y: 50%;
+  --fallback-bg: #1b1b1c;
+}
+
+body[data-backdrop="sharp"] {
+  --cover-blur: clamp(0.6px, 0.08vw, 3px);
+  --cover-brightness: 0.66;
+  --cover-saturation: 1.10;
+}
+
+body[data-backdrop="soft"] {
+  --cover-blur: clamp(5px, 0.55vw, 18px);
+  --cover-brightness: 0.60;
+  --cover-saturation: 1.14;
+}
+
+body[data-backdrop="hazy"] {
+  --cover-blur: clamp(14px, 1.4vw, 42px);
+  --cover-brightness: 0.64;
+  --cover-saturation: 1.20;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: var(--fallback-bg);
+}
+
+body {
+  color: var(--ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  user-select: none;
+  cursor: default;
+}
+
+#app {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  background: var(--fallback-bg);
+  /* The content area must receive pointer events for the long-press album
+     pan gesture. Native window dragging lives in the transparent top strip. */
+  -webkit-app-region: no-drag;
+}
+
+.window-drag {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--titlebar-h);
+  z-index: 10;
+  -webkit-app-region: drag;
+}
+
+body.is-maximized .window-drag,
+body.is-fullscreen .window-drag {
+  display: none;
+}
+
+/* --------------------------------------------------------------------------
+   Album artwork layer. Pseudo-elements only carry gradients/vignette; the
+   visible content of the window is still just artwork + lyrics.
+   -------------------------------------------------------------------------- */
+.cover-stage {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  background: var(--fallback-bg);
+}
+
+.cover-stage::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  background:
+    linear-gradient(180deg, rgba(4, 6, 10, 0.30) 0%, rgba(4, 6, 10, 0.08) 38%, rgba(4, 6, 10, 0.25) 73%, rgba(4, 6, 10, 0.62) 100%),
+    radial-gradient(ellipse at 50% 46%, rgba(4, 6, 10, 0) 32%, rgba(4, 6, 10, 0.34) 100%),
+    linear-gradient(90deg, rgba(4, 6, 10, 0.20) 0%, rgba(4, 6, 10, 0) 22%, rgba(4, 6, 10, 0) 78%, rgba(4, 6, 10, 0.20) 100%);
+  transition: opacity 0.9s ease;
+}
+
+.cover-img {
+  position: absolute;
+  inset: -5%;
+  z-index: 1;
+  width: 110%;
+  height: 110%;
+  object-fit: cover;
+  object-position: var(--cover-pan-x) var(--cover-pan-y);
+  opacity: 0;
+  filter: brightness(var(--cover-brightness)) saturate(var(--cover-saturation)) contrast(1.04) blur(var(--cover-blur));
+  transform-origin: 50% 46%;
+  animation: cover-drift 72s ease-in-out infinite alternate;
+  transition: opacity 0.9s cubic-bezier(0.22, 0.61, 0.36, 1), filter 0.8s ease;
+  -webkit-user-drag: none;
+  pointer-events: none;
+}
+
+.cover-img.is-visible {
+  opacity: 1;
+}
+
+body.no-cover .cover-img {
+  opacity: 0;
+}
+
+/* The pure-colour fallback: RGB(27, 27, 28). No gradients, no
+   animation, just the flat canvas from the reference design. */
+body.no-cover .cover-stage::after {
+  background: none;
+}
+
+body.is-idle .cover-stage::after {
+  opacity: 0.82;
+}
+
+body.is-paused .cover-img {
+  animation-play-state: paused;
+  filter: brightness(calc(var(--cover-brightness) - 0.10)) saturate(0.88) contrast(1.03) blur(var(--cover-blur));
+}
+
+body.is-cover-panning .cover-img {
+  animation-play-state: paused;
+}
+
+body.is-cover-panning #app {
+  cursor: grabbing;
+}
+
+/* --------------------------------------------------------------------------
+   Lyrics layer
+   -------------------------------------------------------------------------- */
+.lyrics-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  overflow: hidden;
+  pointer-events: none;
+  opacity: 1;
+  transition: opacity 0.7s ease;
+}
+
+body.is-paused .lyrics-layer {
+  opacity: 0.8;
+}
+
+body.is-idle .lyrics-layer {
+  opacity: 1;
+}
+
+.lyrics-layer.is-waiting .token .token-text {
+  opacity: 0.30;
+}
+
+/* Text is moved/scaled only with opacity and transforms. Blur filters on
+   animated, rotated glyph layers produced hairline artifacts at word edges. */
+.token {
+  position: absolute;
+  margin: 0;
+  padding: 0;
+  font-family: var(--font-sans);
+  font-size: var(--fs, 64px);
+  font-weight: var(--fw, 800);
+  font-synthesis: none;
+  line-height: 1.04;
+  white-space: pre;
+  color: var(--ink);
+  transform: translate(-50%, -50%) rotate(var(--rot, 0deg));
+  transform-origin: 50% 50%;
+  opacity: 0;
+  z-index: var(--z, 1);
+  animation: token-in var(--in-dur, 0.82s) cubic-bezier(0.16, 0.84, 0.32, 1.12) var(--in-delay, 0s) both;
+  pointer-events: none;
+}
+
+.token.is-instant {
+  animation: none;
+  opacity: 1;
+}
+
+.token-float {
+  display: block;
+  animation: token-bob var(--bob-dur, 7s) ease-in-out var(--bob-delay, 0s) infinite alternate;
+}
+
+.token-text {
+  position: relative;
+  display: inline-block;
+  transition: transform 0.34s cubic-bezier(0.2, 0.7, 0.3, 1), opacity 0.72s ease;
+}
+
+.token.is-active .token-text {
+  transform: scale(1.035);
+}
+
+.token .txt {
+  display: block;
+  margin: 0;
+  padding: 0;
+  white-space: pre;
+}
+
+.token .txt.base {
+  color: var(--ink);
+  opacity: 0.96;
+  text-shadow:
+    0 2px 26px rgba(0, 0, 0, 0.46),
+    0 1px 2px rgba(0, 0, 0, 0.32);
+}
+
+.token .txt.fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  color: var(--accent);
+  opacity: 0;
+  /* Extend the clip vertically past the line box so descenders (g/y/q) are
+     painted, while the horizontal edge still sweeps with --p. */
+  clip-path: inset(-0.5em calc(100% - var(--p, 0%)) -0.5em 0);
+  transition: opacity 0.34s ease;
+}
+
+.token.is-active .txt.fill {
+  opacity: 1;
+}
+
+/* Status / idle typography. Still the same lyric layer and the same token system. */
+.message-sub {
+  position: absolute;
+  left: 50%;
+  top: var(--sub-y, 82%);
+  margin: 0;
+  padding: 0;
+  max-width: 86%;
+  font-family: var(--font-sans);
+  font-size: var(--sub-fs, 18px);
+  font-weight: 500;
+  letter-spacing: 0.10em;
+  line-height: 1.6;
+  text-align: center;
+  white-space: nowrap;
+  color: rgba(247, 242, 231, 0.72);
+  text-shadow: 0 2px 16px rgba(0, 0, 0, 0.46);
+  opacity: 0;
+  transform: translate(-50%, 14px);
+  animation: sub-in 0.9s cubic-bezier(0.2, 0.7, 0.3, 1) 0.34s both;
+  pointer-events: none;
+}
+
+.message-sub.is-instant {
+  animation: none;
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+/* --------------------------------------------------------------------------
+   Keyframes
+   -------------------------------------------------------------------------- */
+@keyframes token-in {
+  0% {
+    opacity: 0;
+    transform: translate(calc(-50% + var(--dx, 0px)), calc(-50% + var(--dy, 26px))) scale(0.78)
+      rotate(calc(var(--rot, 0deg) + var(--spin, 8deg)));
+  }
+  34% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1) rotate(var(--rot, 0deg));
+  }
+}
+
+@keyframes token-bob {
+  from {
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+  to {
+    transform: translate3d(0, var(--bob, -6px), 0) rotate(var(--wob, 0.8deg));
+  }
+}
+
+@keyframes sub-in {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, 14px);
+  }
+  100% {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+@keyframes cover-drift {
+  0% {
+    transform: scale(1.035) translate3d(0, 0, 0);
+  }
+  50% {
+    transform: scale(1.065) translate3d(-0.6%, -0.5%, 0);
+  }
+  100% {
+    transform: scale(1.055) translate3d(0.6%, 0.55%, 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cover-img,
+  .token,
+  .token-float,
+  .message-sub {
+    animation: none !important;
+  }
+
+  .token {
+    opacity: 1;
+  }
+
+  .message-sub {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}

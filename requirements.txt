@@ -1,0 +1,12 @@
+# Windows-only Python dependencies for the media/OCR bridge.
+# The release layout also ships these in backend/vendor; this file is for
+# developers who prefer a normal Python environment.
+Pillow==12.2.0
+winrt-runtime==4.2.1
+winrt-Windows.Foundation==4!10.0.28000.3231
+winrt-Windows.Foundation.Collections==4!10.0.28000.3231
+winrt-Windows.Graphics.Imaging==4!10.0.28000.3231
+winrt-Windows.Media.Control==4!10.0.28000.3231
+winrt-Windows.Media.Ocr==4!10.0.28000.3231
+winrt-Windows.Storage.Streams==4!10.0.28000.3231
+typing_extensions==4.16.0

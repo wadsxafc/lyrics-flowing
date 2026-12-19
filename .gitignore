@@ -1,0 +1,48 @@
+# Local runtime and build output
+node_modules/
+dist/
+*.zip
+# The Python standard library is shipped as a zip and is required at runtime.
+!runtime/python/python313.zip
+*.log
+
+# Local user data (portable fallback, lyrics cache, settings, logs)
+浮词-data/
+**/浮词-data/
+**/cache/
+**/logs/
+last-cover*.json
+last-cover*.img
+window-state.json
+launcher-error.log
+
+# Python
+__pycache__/
+*.py[co]
+.venv/
+venv/
+
+# Temporary test/build files
+tests/.tmp-*/
+.piptmp2/
+*.tmp
+*.bak
+*~
+*.pdb
+.pytest_cache/
+.coverage
+
+# OS / editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+
+# Local secrets (never commit)
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+.npmrc

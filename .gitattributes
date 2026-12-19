@@ -1,0 +1,15 @@
+# Normalize text files where safe; keep shipped binaries byte-for-byte.
+* text=auto
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.exe binary
+*.dll binary
+*.pyd binary
+*.zip binary
+*.pak binary
+*.bin binary
+*.woff binary
+*.woff2 binary
