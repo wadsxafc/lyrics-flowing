@@ -28,11 +28,16 @@ import sys
 import threading
 import time
 from ctypes import wintypes
+from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 VENDOR = os.path.join(HERE, "vendor")
 if VENDOR not in sys.path:
     sys.path.insert(0, VENDOR)
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+from kugou_clock_fast import ClockRoi, find_clock_box
 
 USER32 = ctypes.WinDLL("user32", use_last_error=True)
 GDI32 = ctypes.WinDLL("gdi32", use_last_error=True)
@@ -40,6 +45,12 @@ GDI32 = ctypes.WinDLL("gdi32", use_last_error=True)
 try:
     USER32.SetProcessDPIAware.restype = wintypes.BOOL
     USER32.SetProcessDPIAware()
+except Exception:
+    pass
+
+try:
+    USER32.GetDpiForWindow.argtypes = [wintypes.HWND]
+    USER32.GetDpiForWindow.restype = wintypes.UINT
 except Exception:
     pass
 
@@ -376,53 +387,144 @@ async def _recognize_ocr_bytes(ocr_bytes):
     return await engine.recognize_async(bitmap)
 
 
-async def _read_ocr_bmp(bmp_bytes):
-    # Windows OCR is noticeably more reliable on the small bottom-bar digits
-    # after high-quality enlargement.  Nearest-neighbour/GDI stretch is not
-    # good enough (it commonly loses leading zeros); Pillow's Lanczos is.
-    # One scale can still drop the current minute digits on some frames, so
-    # try a full-bar 3x and 2x pass, then a tighter time-label crop.
-    candidates = []
+
+def _clock_locator():
+    locator = getattr(_OCR_THREAD_LOCAL, "clock_locator", None)
+    if locator is None:
+        locator = ClockRoi()
+        _OCR_THREAD_LOCAL.clock_locator = locator
+    return locator
+
+
+def _ocr_limit():
+    # The engine's supported dimensions depend on Windows. Still bound our
+    # work independently and always keep a whole-width candidate.
+    cached = getattr(_OCR_THREAD_LOCAL, "max_image_dimension", None)
+    if cached is not None:
+        return cached
+    try:
+        from winrt.windows.media.ocr import OcrEngine
+        bound = int(OcrEngine.max_image_dimension)
+        if bound <= 0:
+            return 2600
+        _OCR_THREAD_LOCAL.max_image_dimension = min(6000, bound)
+        return _OCR_THREAD_LOCAL.max_image_dimension
+    except Exception:
+        return 2600
+
+
+def _probe_plan(image, box, scales, limit):
+    from PIL import Image
+
+    crop = image if box == (0, 0, image.width, image.height) else image.crop(box)
+    dims = set()
+    for scale in scales:
+        factor = min(scale, limit / max(crop.size), (3_000_000 / (crop.width * crop.height)) ** .5)
+        size = (max(1, int(crop.width * factor)), max(1, int(crop.height * factor)))
+        if size in dims:
+            continue
+        dims.add(size)
+        scaled = crop if crop.size == size else crop.resize(size, Image.Resampling.LANCZOS)
+        output = io.BytesIO()
+        scaled.save(output, format="PNG")
+        yield box, size, output.getvalue()
+
+
+def _observed(presenter, recognizer):
+    return SimpleNamespace(text=presenter.text, recognizer=recognizer)
+
+
+async def _read_ocr_bmp(bmp_bytes, geometry=None, observed_at=0):
+    '''PrintWindow still captures the complete window; ROI only reduces OCR work.'''
+    last_result = None
+    last_error = None
+    locator = _clock_locator() if geometry is not None else None
     try:
         from PIL import Image
 
         with Image.open(io.BytesIO(bmp_bytes)) as source:
-            image = source.convert("RGB")
-            width, height = image.size
-            for scale in (3, 2):
-                if width * scale > 6000:
-                    continue
-                output = io.BytesIO()
-                image.resize(
-                    (width * scale, height * scale), Image.Resampling.LANCZOS
-                ).save(output, format="PNG")
-                candidates.append(output.getvalue())
-            crop = image.crop(
-                (
-                    int(width * 0.18),
-                    int(height * 0.38),
-                    int(width * 0.40),
-                    int(height * 0.88),
-                )
-            )
-            if crop.width > 0 and crop.height > 0:
-                output = io.BytesIO()
-                crop.resize(
-                    (crop.width * 3, crop.height * 3), Image.Resampling.LANCZOS
-                ).save(output, format="PNG")
-                candidates.append(output.getvalue())
+            frame = source.convert("RGB")
     except Exception:
-        candidates.append(bmp_bytes)
+        if locator:
+            locator.clear()
+        return _observed(await _recognize_ocr_bytes(bmp_bytes), "windows-full")
 
-    last_result = None
-    for candidate in candidates:
-        result = await _recognize_ocr_bytes(candidate)
-        last_result = result
-        if parse_clock_text(result.text):
-            return result
+    limit = None
+    full_box = (0, 0, frame.width, frame.height)
+    if locator:
+        try:
+            crop_ink = locator.tracked_crop(frame, geometry, observed_at)
+        except Exception:
+            locator.clear()
+            crop_ink = None
+        if crop_ink:
+            _, ink = crop_ink
+            recheck = locator.needs_full(observed_at)
+            token = locator.try_digits(ink, observed_at, remember=not recheck)
+            if token and not recheck:
+                return SimpleNamespace(text=token, recognizer="digits-roi")
+            if not token and not locator.needs_full(observed_at, hard=True):
+                # A likely seek, unfamiliar number or local audit: use WinRT
+                # on the known small region first. An apparently misplaced
+                # clock or a changed duration forces whole-band localization.
+                try:
+                    limit = _ocr_limit()
+                    for box, size, image in _probe_plan(frame, locator.box, (3,), limit):
+                        result = await _recognize_ocr_bytes(image)
+                        parsed = parse_clock_text(result.text)
+                        if parsed and parsed["durationMs"] == locator.total:
+                            numeric = parsed["positionMs"], parsed["durationMs"]
+                            located = find_clock_box(result, numeric, box, size, frame.size)
+                            if located and max(abs(a-b) for a,b in zip(located[1], locator.box)) <= 5:
+                                locator.accept_generic(frame, geometry, observed_at, located, numeric)
+                                return _observed(result, "windows-roi")
+                except Exception as exc:
+                    last_error = exc
+                locator.clear()
+            # For planned full revalidation do not clear good templates.
+            # The new full result must independently confirm the same area.
+
+    # A flat frame has no numbers. Never mine previous OCR or manufacture
+    # a progress update when PrintWindow delivered blank pixels.
+    if all(lo == hi for lo,hi in frame.getextrema()):
+        if locator:
+            locator.clear()
+        return SimpleNamespace(text="", recognizer="blank")
+    if limit is None:
+        limit = _ocr_limit()
+    narrow = (int(frame.width * .18), int(frame.height * .38),
+              int(frame.width * .40), int(frame.height * .88))
+    plan = [(full_box, (3, 2, 1))]
+    if narrow[2] > narrow[0] and narrow[3] > narrow[1]:
+        plan.append((narrow, (3,)))
+    for target, scales in plan:
+        for box, size, encoded in _probe_plan(frame, target, scales, limit):
+            try:
+                result = await _recognize_ocr_bytes(encoded)
+            except Exception as exc:
+                last_error = exc
+                continue
+            last_result = result
+            parsed = parse_clock_text(result.text)
+            if parsed:
+                if locator:
+                    numeric = parsed["positionMs"], parsed["durationMs"]
+                    try:
+                        located = find_clock_box(result, numeric, box, size, frame.size)
+                        if located:
+                            locator.accept_generic(frame, geometry, observed_at, located, numeric, full=True)
+                        else:
+                            locator.clear()
+                    except Exception:
+                        locator.clear()
+                return _observed(result, "windows-full")
+    if locator:
+        locator.clear()
     if last_result is not None:
-        return last_result
-    return await _recognize_ocr_bytes(bmp_bytes)
+        return _observed(last_result, "windows-full")
+    if last_error is not None:
+        raise last_error
+    return _observed(await _recognize_ocr_bytes(bmp_bytes), "windows-full")
 
 
 async def read_kugou_ui_sample():
@@ -430,6 +532,7 @@ async def read_kugou_ui_sample():
     started_at = int(time.time() * 1000)
     window = find_kugou_window()
     if not window:
+        _clock_locator().clear()
         return {
             "ok": False,
             "error": "no-visible-kugou-window",
@@ -439,9 +542,19 @@ async def read_kugou_ui_sample():
     capture_info = {}
     try:
         bmp = capture_bottom_bmp(window["hwnd"], capture_info)
-        result = await _read_ocr_bmp(bmp)
+        center = (capture_info["captureStartAt"] + capture_info["captureEndAt"]) // 2
+        try:
+            dpi = int(USER32.GetDpiForWindow(window["hwnd"]))
+        except Exception:
+            dpi = 0
+        geometry = (
+            window["hwnd"], window.get("width"), window.get("height"), dpi,
+            capture_info.get("captureMethod"),
+        )
+        result = await _read_ocr_bmp(bmp, geometry, center)
         parsed = parse_clock_text(result.text)
     except Exception as exc:
+        _clock_locator().clear()
         return {
             "ok": False,
             "error": str(exc) or exc.__class__.__name__,
@@ -470,6 +583,7 @@ async def read_kugou_ui_sample():
         "raw": parsed["raw"],
         "source": "kugou-window-ocr",
         "captureMethod": capture_info.get("captureMethod", ""),
+        "recognizer": getattr(result, "recognizer", "windows-full"),
     }
 
 
