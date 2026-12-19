@@ -244,7 +244,7 @@ body.is-idle .lyrics-layer {
   /* Extend the clip vertically past the line box so descenders (g/y/q) are
      painted, while the horizontal edge still sweeps with --p. */
   clip-path: inset(-0.5em calc(100% - var(--p, 0%)) -0.5em 0);
-  transition: opacity 0.34s ease;
+  transition: opacity 0.08s ease-out;
 }
 
 .token.is-active .txt.fill {
@@ -304,11 +304,11 @@ body[data-lyric-layout="edge"] .compact-lyric {
    -------------------------------------------------------------------------- */
 @keyframes token-in {
   0% {
-    opacity: 0;
+    opacity: 0.55;
     transform: translate(calc(-50% + var(--dx, 0px)), calc(-50% + var(--dy, 26px))) scale(0.78)
       rotate(calc(var(--rot, 0deg) + var(--spin, 8deg)));
   }
-  34% {
+  14% {
     opacity: 1;
   }
   100% {

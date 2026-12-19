@@ -13,8 +13,12 @@ PREFIX='FloatingLyrics/'
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('runtime_zip',type=Path); ap.add_argument('output_zip',type=Path);args=ap.parse_args()
-    lock=json.loads((ROOT/'package-lock.json').read_text(encoding='utf-8'))['packages']['node_modules/electron']['version']
-    if lock!=RUNTIME:raise ValueError('Update the pinned Electron version and official checksum together.')
+    manifest=json.loads((ROOT/'package.json').read_text(encoding='utf-8'))
+    lock=json.loads((ROOT/'package-lock.json').read_text(encoding='utf-8'))
+    if lock['packages']['node_modules/electron']['version']!=RUNTIME:
+        raise ValueError('Update the pinned Electron version and official checksum together.')
+    if manifest['version']!=lock['version'] or manifest['version']!=lock['packages']['']['version']:
+        raise ValueError('Application version and lockfile disagree.')
     with args.runtime_zip.open('rb') as f:
         if hashlib.file_digest(f,'sha256').hexdigest()!=DIGEST:raise ValueError('Runtime checksum mismatch.')
     sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
@@ -43,11 +47,16 @@ def main():
 测试进度：保持酷狗主窗口不最小化；在酷狗依次快进、后退、暂停后拖动，再单独最小化浮词并切两首、重新展开。收到有效进度后，浮词应该直接显示当前句；新歌词未就绪时只显示“正在寻找歌词”。
 如果酷狗没有通过 Windows 提供进度且主窗口也最小化了，浮词只能等较慢的检查点，不保证立刻跟上。
 两个入口共用一个独立的体验配置目录：%LOCALAPPDATA%\\FloatingLyrics-Branch-20261219。不会写入原版浮词的用户配置。
-本包以原版渲染器与官方 Electron 运行时构建，未作为正式发布签名；不含歌曲音频。原项目及许可证见 engine/resources/app。
+这是用户 fork 的独立预览，不是上游官方版；应用未签名，不含歌曲音频。原项目及许可证见 engine/resources/app。
 '''
+        guide=f"版本：{manifest['version']} / {sha[:12]}\n"+guide
         out.writestr(PREFIX+'Read-me.txt',guide.replace('\n','\r\n').encode('utf-8-sig'))
-        out.writestr(PREFIX+'build-info.json',json.dumps({'source':'https://github.com/wadsxafc/lyrics-flowing','commit':sha,
-            'electron':RUNTIME,'electron_archive_sha256':DIGEST,'arch':'win32-x64','kind':'unpublished branch build'},indent=2))
+        out.writestr(PREFIX+'build-info.json',json.dumps({
+            'upstream':'https://github.com/wadsxafc/lyrics-flowing',
+            'source':'https://github.com/shanec7825/lyrics-flowing',
+            'commit':sha,'version':manifest['version'],'electron':RUNTIME,
+            'electron_archive_sha256':DIGEST,'arch':'win32-x64','kind':'independent branch prerelease',
+        },indent=2))
     with zipfile.ZipFile(args.output_zip) as out:
         assert out.testzip() is None
         assert out.read(PREFIX+'engine/FloatingLyrics.exe').startswith(b'MZ')

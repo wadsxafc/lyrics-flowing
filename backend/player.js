@@ -44,7 +44,18 @@ const CHECKPOINT_LEAD_MAX_MS = 8000;
 // The clock is shown as whole seconds, so centre it and only use it to correct
 // confirmed discontinuities (seeks) or clearly different track durations.
 // Require a full second of drift across two samples to ignore normal rounding.
-const UI_TIME_BIAS_MS = 500;
+const UI_CLOCK_STEP_MS = 1000;
+const UI_TIME_BIAS_MS = UI_CLOCK_STEP_MS / 2;
+const UI_CAPTURE_MAX_SPAN_MS = 600;
+const UI_PHASE_GUARD_MS = 24;
+const UI_PHASE_WINDOW_MS = 4500;
+const UI_PHASE_SAMPLES = 6;
+const UI_PHASE_MIN_SAMPLES = 3;
+const UI_PHASE_WIDTH_MS = 460;
+const UI_PHASE_MIN_ERROR_MS = 40;
+const UI_PHASE_SEEK_MARGIN_MS = 180;
+const UI_PHASE_HARD_SEEK_GAP_MS = 460;
+const UI_PHASE_MAX_NUDGE_MS = 160;
 const UI_POSITION_TOLERANCE_MS = 1000;
 const UI_CONFIRM_TOLERANCE_MS = 1500;
 const UI_SAMPLE_MAX_AGE_MS = 4000;
@@ -242,6 +253,29 @@ class IniCheckpointSync {
   }
 }
 
+// At normal playback speed an uninterrupted clock is position = epoch + phase.
+// A whole-second displayed value bounds that phase, rather than revealing the
+// unknown fraction. Keep the capture interval and a small frame allowance.
+function ocrPhase(sample, observedAt, now) {
+  const start = sample.captureStartAt;
+  const end = sample.captureEndAt;
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < observedAt ||
+      start > observedAt || end - start > UI_CAPTURE_MAX_SPAN_MS ||
+      start <= 0 || end > now + UI_PHASE_GUARD_MS) return null;
+  return {
+    seenAt: observedAt,
+    low: sample.positionMs - end - UI_PHASE_GUARD_MS,
+    high: sample.positionMs + UI_CLOCK_STEP_MS - start + UI_PHASE_GUARD_MS,
+  };
+}
+
+function sharedOcrPhase(samples) {
+  if (!samples.length) return null;
+  const low = Math.max(...samples.map(sample => sample.low));
+  const high = Math.min(...samples.map(sample => sample.high));
+  return low <= high ? {low, high} : null;
+}
+
 class UiTimeSync {
   constructor() {
     this.reset(0);
@@ -258,7 +292,41 @@ class UiTimeSync {
     this.candidate = null;
     this.durationCandidate = null;
     this.initialCandidate = null;
+    this.phaseSamples = [];
     this.lastObservedAt = Math.max(this.lastObservedAt, Number(now) || 0);
+  }
+
+  // Only correct a stable run when at least three observations agree on a
+  // narrow range and the running clock is outside it. Small bounded
+  // corrections do not count as a seek or restart the word animations.
+  _phaseNudge(sample, currentPosition, now) {
+    if (!sample) {
+      this.phaseSamples = [];
+      return undefined;
+    }
+    const recent = this.phaseSamples.filter(value => now - value.seenAt <= UI_PHASE_WINDOW_MS);
+    const next = [...recent, sample].slice(-UI_PHASE_SAMPLES);
+    const shared = sharedOcrPhase(next);
+    this.phaseSamples = shared ? next : [sample];
+    if (!shared || next.length < UI_PHASE_MIN_SAMPLES || shared.high - shared.low > UI_PHASE_WIDTH_MS) return undefined;
+    const phase = currentPosition - now;
+    if (phase >= shared.low - UI_PHASE_MIN_ERROR_MS && phase <= shared.high + UI_PHASE_MIN_ERROR_MS) return undefined;
+    const nudge = (shared.low + shared.high) / 2 - phase;
+    return currentPosition + Math.max(-UI_PHASE_MAX_NUDGE_MS, Math.min(UI_PHASE_MAX_NUDGE_MS, nudge));
+  }
+
+  _confirmedPosition(previous, observed, now, playing, positionMs, fallback) {
+    this.phaseSamples = [];
+    if (previous?.phase && observed.phase) {
+      if (!playing) return previous.positionMs === positionMs ? fallback : undefined;
+      const common = sharedOcrPhase([previous.phase, observed.phase]);
+      if (!common) return undefined;
+      this.phaseSamples = [previous.phase, observed.phase];
+      return now + (common.low + common.high) / 2;
+    }
+    // Older fixtures/bridges carried a midpoint only. Preserve their existing
+    // coarse calibration rather than pretending we know their capture window.
+    return fallback;
   }
 
   isFresh(now) {
@@ -291,6 +359,8 @@ class UiTimeSync {
     const uiDuration = Number(sample.durationMs) || 0;
     const uiAtSample = positionMs + UI_TIME_BIAS_MS;
     const uiAtNow = uiAtSample + (playing ? Math.max(0, now - observedAt) : 0);
+    const phase = ocrPhase(sample, observedAt, now);
+    const observed = {observedAt, uiAtSample, positionMs, phase, playing};
     const result = {};
 
     if (uiDuration > 0) {
@@ -315,24 +385,32 @@ class UiTimeSync {
       const previous = this.initialCandidate;
       const expectedNow = previous
         ? previous.uiAtSample +
-          (previous.playing === playing ? Math.max(0, now - previous.observedAt) : 0)
+          (previous.playing && playing ? Math.max(0, now - previous.observedAt) : 0)
         : 0;
       const consistent =
         previous &&
         previous.playing === playing &&
         Math.abs(uiAtNow - expectedNow) <= UI_CONFIRM_TOLERANCE_MS;
-      if (consistent) {
-        result.positionMs = uiAtNow;
+      if (consistent) result.positionMs = this._confirmedPosition(previous, observed, now, playing, positionMs, uiAtNow);
+      if (result.positionMs !== undefined) {
         this.trackAdopted = true;
         this.initialCandidate = null;
         this.lastGoodAt = observedAt;
       } else {
-        this.initialCandidate = { observedAt, uiAtSample, playing };
+        this.initialCandidate = observed;
       }
       this.candidate = null;
     } else {
       const drift = uiAtNow - currentPosition;
-      if (Math.abs(drift) >= UI_POSITION_TOLERANCE_MS) {
+      const localPhase = currentPosition - now;
+      const rangeMiss = playing && phase
+        ? Math.max(phase.low - localPhase, localPhase - phase.high)
+        : 0;
+      const coarseSeek = Math.abs(drift) >= UI_POSITION_TOLERANCE_MS;
+      // Two whole-second readings can prove a short seek when the current
+      // clock sits well outside BOTH capture ranges, even if their midpoints
+      // disagree with it by less than a full second.
+      if (coarseSeek || rangeMiss > UI_PHASE_SEEK_MARGIN_MS) {
         const previous = this.candidate;
         const sameDirection = previous && Math.sign(previous.drift) === Math.sign(drift);
         const expectedNow = previous
@@ -345,20 +423,29 @@ class UiTimeSync {
           previous.playing === playing &&
           Math.abs(uiAtNow - expectedNow) <= UI_CONFIRM_TOLERANCE_MS;
         if (consistent) {
-          result.positionMs = uiAtNow;
+          result.positionMs = this._confirmedPosition(previous, observed, now, playing, positionMs, uiAtNow);
+          if (playing && previous.phase && phase && Number.isFinite(result.positionMs)) {
+            // Use the distance from both feasible ranges, not the fairly
+            // arbitrary midpoint, to decide whether to interrupt animation.
+            const common = sharedOcrPhase([previous.phase, phase]);
+            const provenGap = Math.max(common.low - localPhase, localPhase - common.high);
+            if (provenGap < UI_PHASE_HARD_SEEK_GAP_MS) {
+              const nudge = result.positionMs - currentPosition;
+              result.positionMs = currentPosition + Math.max(-UI_PHASE_MAX_NUDGE_MS, Math.min(UI_PHASE_MAX_NUDGE_MS, nudge));
+            }
+          }
+        }
+        if (result.positionMs !== undefined) {
           this.candidate = null;
           this.lastGoodAt = observedAt;
         } else {
-          this.candidate = {
-            observedAt,
-            uiAtSample,
-            drift,
-            playing,
-          };
+          this.candidate = {...observed, drift};
+          this.phaseSamples = [];
         }
       } else {
         this.candidate = null;
         this.lastGoodAt = observedAt;
+        result.positionMs = this._phaseNudge(playing ? phase : null, currentPosition, now);
       }
     }
 
@@ -641,6 +728,7 @@ class PlayerService extends EventEmitter {
       connected: this.bridgeReady,
       connectionError: this.bridgeReady ? '' : this.bridgeError || '',
       positionMs: this.track ? this.clock.positionAt(now) : 0,
+      positionSampledAt: now,
       positionRevision: this.positionRevision,
       trackRevision: this.trackRevision,
       durationMs: this.track ? Math.max(this.clock.durationMs, this.track.knownDurationMs || 0) : 0,

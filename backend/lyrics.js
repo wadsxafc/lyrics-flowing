@@ -506,7 +506,7 @@ function parseKrc(text, options = {}) {
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
 
-    const off = /^\[offset:(-?\d+)\]$/i.exec(trimmed);
+    const off = /^\[offset\s*:\s*([+-]?\d+)\s*\]$/i.exec(trimmed);
     if (off) {
       offsetMs = Number(off[1]) || 0;
       continue;
@@ -625,7 +625,7 @@ function parseLrc(text, options = {}) {
   const raw = String(text || '').replace(/^\uFEFF/, '');
   const { title = '', artist = '', durationMs = 0 } = options;
   let offsetMs = 0;
-  const offsetMatch = /^\[offset:(-?\d+)\]/im.exec(raw);
+  const offsetMatch = /^[ \t]*\[offset[ \t]*:[ \t]*([+-]?\d+)[ \t]*\]/im.exec(raw);
   if (offsetMatch) offsetMs = Number(offsetMatch[1]) || 0;
   const totalMatch = /^\[total:(\d+)\]/im.exec(raw);
   const totalMs = totalMatch ? Number(totalMatch[1]) || 0 : 0;

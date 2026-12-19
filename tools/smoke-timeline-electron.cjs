@@ -64,8 +64,9 @@ test('native Electron: seek while playing, paused or minimized, focus snapshots,
       atomicallyWrite(statePath,payload);
     }
     function ocr(positionMs){
+      const captured=Date.now()-75; // simulate elapsed capture-to-recognition time
       atomicallyWrite(uiPath,{ok:true,positionMs,durationMs:180000,
-        observedAt:Date.now(),source:'test-window-ocr'});
+        observedAt:captured,captureStartAt:captured-10,captureEndAt:captured+10,source:'test-window-ocr'});
     }
     async function shows(title,part) {
       await page.waitForFunction(s=>Array.from(document.querySelectorAll('#lyricsLayer .txt.base'),n=>n.textContent).join('').replace(/\s+/g,'')===s,

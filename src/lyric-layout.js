@@ -35,7 +35,17 @@
     return lo - 1;
   }
 
-  const helpers = { groupSpans, activeIndex };
+  function snapshotPosition(player, wallNow = Date.now()) {
+    const pos = Math.max(0, Number(player.positionMs) || 0);
+    // Main and window share the same wall clock. Only project while playing
+    // and only for a credible time in transit; pauses never catch up.
+    const age = wallNow - player.positionSampledAt;
+    const elapsed = player.status === 'playing' && Number.isFinite(age) && age >= 0 && age <= 5000 ? age : 0;
+    const duration = Number(player.durationMs) || 0;
+    return duration > 0 ? Math.min(duration, pos + elapsed) : pos + elapsed;
+  }
+
+  const helpers = { groupSpans, activeIndex, snapshotPosition };
   if (typeof module === 'object' && module.exports) module.exports = helpers;
   else root.lyricLayoutTools = helpers;
 })(globalThis);

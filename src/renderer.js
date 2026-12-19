@@ -5,10 +5,9 @@
   const DEFAULT_ACCENT = '#ffd66b';
   const DEFAULT_ACCENT_RGB = '255, 214, 107';
   const MAX_TOKENS = 7;
-  // KuGou's own lyrics are rendered continuously and arrive on screen slightly
-  // later than our discrete token entrance. Lead our timeline a little so the
-  // first visible word of a line still lands with the vocal.
-  const LYRIC_DISPLAY_LEAD_MS = 100;
+  // Start new line motion just before its cue. Word emphasis and paused
+  // seeking still use the actual playback timestamp, not this visual lead.
+  const LYRIC_ENTRANCE_LEAD_MS = 100;
   const COVER_PAN_LONG_PRESS_MS = 450;
   const COVER_PAN_MOVE_TOLERANCE = 6;
   const COVER_PAN_DEFAULT = 50;
@@ -807,7 +806,7 @@
       ui.tokens.push(built);
       container.appendChild(built.el);
     }
-    updateKaraoke(lyricPosition(), true);
+    updateKaraoke(playerPosition(), true);
   }
 
   function renderMessage(primary, secondary, options = {}) {
@@ -871,8 +870,9 @@
     return duration > 0 ? Math.min(pos, duration) : pos;
   }
 
-  function lyricPosition() {
-    return playerPosition() + LYRIC_DISPLAY_LEAD_MS;
+  function displayedLineAt(position, instant = false) {
+    const lead = ui.playing && !instant ? LYRIC_ENTRANCE_LEAD_MS : 0;
+    return activeLineIndexAt(position + lead);
   }
 
   function tokenProgressAt(token, position) {
@@ -935,8 +935,8 @@
 
   function syncLyricsToPosition(instant = false) {
     if (ui.mode !== 'ready' || !ui.lines.length) return;
-    const position = lyricPosition();
-    const active = activeLineIndexAt(position);
+    const position = playerPosition();
+    const active = displayedLineAt(position, instant);
     const display = active >= 0 ? active : 0;
     const mode = active >= 0 ? 'active' : 'waiting';
     if (instant || display !== ui.lineIndex) {
@@ -977,10 +977,11 @@
     if (trackOrder(nextPlayer, prev) < 0) return;
     const now = performance.now();
     const newSong = !sameTrack(prev, nextPlayer);
-    if (!newSong && Number.isSafeInteger(nextPlayer.positionRevision) &&
+    if (!newSong && ((Number.isSafeInteger(nextPlayer.positionRevision) &&
         Number.isSafeInteger(prev.positionRevision) &&
-        nextPlayer.positionRevision < prev.positionRevision) return;
-    const position = Math.max(0, Number(nextPlayer.positionMs) || 0);
+        nextPlayer.positionRevision < prev.positionRevision) ||
+        nextPlayer.positionSampledAt < prev.positionSampledAt)) return;
+    const position = window.lyricLayoutTools.snapshotPosition(nextPlayer);
     const predicted = playerPosition(now);
     const drift = position - predicted;
     const playing = nextPlayer.status === 'playing';
@@ -1418,8 +1419,8 @@
   function reflow(instant) {
     if (!readyFonts) return;
     if (ui.mode === 'ready' && ui.lines && ui.lines.length) {
-      const position = lyricPosition();
-      const active = activeLineIndexAt(position);
+      const position = playerPosition();
+      const active = displayedLineAt(position);
       const display = active >= 0 ? active : 0;
       const mode = active >= 0 ? 'active' : 'waiting';
       const line = ui.lines[display];
