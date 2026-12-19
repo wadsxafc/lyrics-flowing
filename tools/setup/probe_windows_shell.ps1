@@ -18,7 +18,16 @@ if($Worker){
     $local=[Environment]::GetFolderPath('LocalApplicationData')
     Need ((Split-Path $profileHome -Leaf) -match '^ficishell[0-9a-f]{8}(?:[.-].*)?$' -and $local.StartsWith(($profileHome.TrimEnd('\')+'\'),[StringComparison]::OrdinalIgnoreCase)) 'Not the disposable Known Folder.'
     Boot 'disposable Known Folder verified'
-    $native=Get-Content -LiteralPath (Join-Path $Stage 'runtime.json') -Raw | ConvertFrom-Json
+    $runtimePath=Join-Path $Stage 'runtime.json'
+    $native=Get-Content -LiteralPath $runtimePath -Raw | ConvertFrom-Json
+    Boot 'read fixed fixture runtime paths'
+    Need ((Test-Path -LiteralPath $native.node -PathType Leaf) -and (Test-Path -LiteralPath $native.pwsh -PathType Leaf)) 'Node or PowerShell path is not readable by the disposable account.'
+    $who= & (Join-Path ([Environment]::SystemDirectory) 'whoami.exe')
+    Need ($LASTEXITCODE -eq 0 -and $who.Split('\')[-1] -ceq $identity.Name.Split('\')[-1]) 'Native whoami did not run in the expected account.'
+    Boot 'native whoami verified'
+    $small= & $native.node -e "process.stdout.write('node-hello '+process.platform+' '+process.arch+' stdout')"
+    Need ($LASTEXITCODE -eq 0 -and $small -ceq 'node-hello win32 x64 stdout') 'Node hello failed or ran under an unexpected architecture.'
+    Boot $small
     $source=Join-Path $Stage 'official.exe'
     Need ((Sha $source) -ceq $oldHash) 'Published package hash does not match.'
     Boot 'official v1.0.14 reference verified in worker'
@@ -114,7 +123,8 @@ try{
         else{$original=$source;$hostUrl='https://github.com/wadsxafc/lyrics-flowing/releases/download/v1.0.14/FloatingLyrics-1.0.14-win64-Setup.exe';$name='official.exe'}
         $target=Join-Path $case $name
         [IO.File]::Copy($original,$target)
-        [IO.File]::WriteAllLines(($target+':Zone.Identifier'),@('[ZoneTransfer]','ZoneId=3',('HostUrl='+$hostUrl)),[Text.UTF8Encoding]::new($false))
+        Set-Content -LiteralPath $target -Stream Zone.Identifier -Value @('[ZoneTransfer]','ZoneId=3',('HostUrl='+$hostUrl)) -Encoding utf8NoBOM
+        Boot ('retained ZoneId=3 for '+$kind)
         @{kind=$kind;sha=(Sha $original);args=$cmdArgs}|ConvertTo-Json -Compress|Set-Content -LiteralPath (Join-Path $case 'config.json') -Encoding utf8NoBOM
         Boot ('calling Node for '+$kind)
         $ErrorActionPreference='Continue'
