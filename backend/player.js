@@ -54,9 +54,14 @@ const UI_PHASE_SAMPLES = 6;
 const UI_PHASE_MIN_SAMPLES = 3;
 const UI_PHASE_WIDTH_MS = 460;
 const UI_PHASE_MIN_ERROR_MS = 40;
-const UI_PHASE_SEEK_MARGIN_MS = 180;
 const UI_PHASE_HARD_SEEK_GAP_MS = 460;
 const UI_PHASE_MAX_NUDGE_MS = 160;
+const UI_PHASE_PROOF_SPAN_MS = 350;
+const UI_PHASE_SHORT_GAP_MS = 90;
+const UI_PHASE_SHORT_WIDTH_MS = 630;
+const UI_PHASE_INDEPENDENT_GAP_MS = 280;
+const UI_PHASE_SMTC_SPAN_MS = 1050;
+const UI_PHASE_SMTC_GAP_MS = 310;
 const UI_POSITION_TOLERANCE_MS = 1000;
 const UI_CONFIRM_TOLERANCE_MS = 1500;
 const UI_SAMPLE_MAX_AGE_MS = 4000;
@@ -283,6 +288,7 @@ function ocrPhase(sample, observedAt, now, rate) {
       start <= 0 || end > now + UI_PHASE_GUARD_MS) return null;
   return {
     seenAt: observedAt,
+    durationMs: Number(sample.durationMs) || 0,
     low: sample.positionMs - (end + UI_PHASE_GUARD_MS) * rate,
     high: sample.positionMs + UI_CLOCK_STEP_MS - (start - UI_PHASE_GUARD_MS) * rate,
   };
@@ -316,25 +322,6 @@ class UiTimeSync {
     this.lastObservedAt = Math.max(this.lastObservedAt, Number(now) || 0);
   }
 
-  // Only correct a stable run when at least three observations agree on a
-  // narrow range and the running clock is outside it. Small bounded
-  // corrections do not count as a seek or restart the word animations.
-  _phaseNudge(sample, currentPosition, now, rate) {
-    if (!sample) {
-      this.phaseSamples = [];
-      return undefined;
-    }
-    const recent = this.phaseSamples.filter(value => now - value.seenAt <= UI_PHASE_WINDOW_MS);
-    const next = [...recent, sample].slice(-UI_PHASE_SAMPLES);
-    const shared = sharedOcrPhase(next);
-    this.phaseSamples = shared ? next : [sample];
-    if (!shared || next.length < UI_PHASE_MIN_SAMPLES || shared.high - shared.low > UI_PHASE_WIDTH_MS) return undefined;
-    const phase = currentPosition - now * rate;
-    if (phase >= shared.low - UI_PHASE_MIN_ERROR_MS && phase <= shared.high + UI_PHASE_MIN_ERROR_MS) return undefined;
-    const nudge = (shared.low + shared.high) / 2 - phase;
-    return currentPosition + Math.max(-UI_PHASE_MAX_NUDGE_MS, Math.min(UI_PHASE_MAX_NUDGE_MS, nudge));
-  }
-
   _confirmedPosition(previous, observed, now, playing, positionMs, currentPosition, fallback) {
     this.phaseSamples = [];
     if (!playing) {
@@ -356,6 +343,85 @@ class UiTimeSync {
     // Older fixtures/bridges carried a midpoint only. Preserve their existing
     // coarse calibration rather than pretending we know their capture window.
     return fallback;
+  }
+
+  /**
+   * Follow a contiguous run of capture intervals, not a run of "bad" readings.
+   * After a short seek one frame may contradict the old clock while the next
+   * still includes it (whole-second rounding). The intersection of all the
+   * new frames can contradict it even when no two individual midpoints do.
+   */
+  _runningPhase(observed, now, currentPosition, {smtcCurrent, preservePreciseClock}) {
+    const rate = observed.rate;
+    const recent = this.phaseSamples.filter(value =>
+      observed.observedAt - value.seenAt <= UI_PHASE_WINDOW_MS &&
+      (!value.durationMs || !observed.phase.durationMs ||
+        Math.abs(value.durationMs - observed.phase.durationMs) <= UI_DURATION_TOLERANCE_MS));
+    let samples = [...recent, observed.phase].slice(-UI_PHASE_SAMPLES);
+    let bounds = sharedOcrPhase(samples);
+    // A new timing segment follows a scrub, pause or a bad OCR frame. The
+    // longest compatible suffix prevents one misread from dragging the clock,
+    // without throwing out an otherwise useful rounded frame after a seek.
+    while (!bounds && samples.length > 1) {
+      samples = samples.slice(1);
+      bounds = sharedOcrPhase(samples);
+    }
+    this.phaseSamples = samples;
+    const phase = currentPosition - now * rate;
+    const gap = Math.max(bounds.low - phase, phase - bounds.high);
+    if (gap <= UI_PHASE_MIN_ERROR_MS) {
+      this.lastGoodAt = observed.observedAt;
+      if (preservePreciseClock) return null;
+    }
+    const span = observed.observedAt - samples[0].seenAt;
+    const width = bounds.high - bounds.low;
+    const midpoint = now * rate + (bounds.low + bounds.high) / 2;
+    const witnesses = samples.filter(value =>
+      Math.max(value.low - phase, phase - value.high) >= UI_PHASE_INDEPENDENT_GAP_MS).length;
+    if (smtcCurrent) {
+      // A genuine current Windows anchor wins normal rounding and a lone
+      // bad frame. Three independent post-anchor observations of a new
+      // trajectory may disprove it without waiting a fixed six seconds.
+      if (samples.length < 3 || witnesses < 2 || span < UI_PHASE_SMTC_SPAN_MS ||
+          gap <= UI_PHASE_SMTC_GAP_MS || width > UI_PHASE_SHORT_WIDTH_MS) return null;
+    } else {
+      if (samples.length < 2 || span < UI_PHASE_PROOF_SPAN_MS) return null;
+      if (gap < UI_PHASE_HARD_SEEK_GAP_MS || witnesses < 2) {
+        const short = width <= UI_PHASE_SHORT_WIDTH_MS &&
+          gap >= UI_PHASE_SHORT_GAP_MS;
+        if (samples.length < UI_PHASE_MIN_SAMPLES || (!short && width > UI_PHASE_WIDTH_MS) ||
+            Math.abs(midpoint - currentPosition) <= UI_PHASE_MIN_ERROR_MS) return null;
+        // A short correction may be real scrubbing or merely the uncertainty
+        // of a rounded digit. Smooth it; don't retrigger line animations.
+        const nudge = Math.max(-UI_PHASE_MAX_NUDGE_MS, Math.min(UI_PHASE_MAX_NUDGE_MS, midpoint - currentPosition));
+        this.lastGoodAt = observed.observedAt;
+        return {positionMs: currentPosition + nudge};
+      }
+    }
+
+    this.lastGoodAt = observed.observedAt;
+    return {positionMs: midpoint, seek: true};
+  }
+
+  _pausedRange(observed, currentPosition, smtcCurrent) {
+    const {positionMs, observedAt} = observed;
+    if (currentPosition >= positionMs && currentPosition < positionMs + UI_CLOCK_STEP_MS) {
+      this.lastGoodAt = observedAt;
+      this.candidate = null;
+      return null;
+    }
+    const previous = this.candidate;
+    const consecutive = previous && !previous.playing && previous.positionMs === positionMs
+      ? previous.consecutive + 1 : 1;
+    const firstSeenAt = consecutive > 1 ? previous.firstSeenAt : observedAt;
+    this.candidate = {...observed, consecutive, firstSeenAt};
+    if (consecutive < (smtcCurrent ? 3 : 2)) return null;
+    // No claim of millisecond precision while paused: the display only gives
+    // us the second. Do not move at all when the exact clock fits that second.
+    if (smtcCurrent && observedAt - firstSeenAt < UI_PHASE_SMTC_SPAN_MS) return null;
+    this.lastGoodAt = observedAt;
+    this.candidate = null;
+    return {positionMs: observed.uiAtSample, seek: true};
   }
 
   isFresh(now) {
@@ -434,17 +500,17 @@ class UiTimeSync {
         this.initialCandidate = observed;
       }
       this.candidate = null;
-    } else {
+    } else if (!playing) {
+      Object.assign(result, this._pausedRange(observed, currentPosition, !!context.smtcCurrent));
+    } else if (phase) {
+      this.candidate = null;
+      Object.assign(result, this._runningPhase(observed, now, currentPosition, context));
+    } else if (!context.smtcCurrent) {
+      // Older bridge payloads lack capture bounds. Keep the coarser
+      // independent-sample logic; do not let it challenge a fresh SMTC anchor.
       const drift = uiAtNow - currentPosition;
-      const localPhase = currentPosition - now * rate;
-      const rangeMiss = playing && phase
-        ? Math.max(phase.low - localPhase, localPhase - phase.high)
-        : 0;
       const coarseSeek = Math.abs(drift) >= UI_POSITION_TOLERANCE_MS;
-      // Two whole-second readings can prove a short seek when the current
-      // clock sits well outside BOTH capture ranges, even if their midpoints
-      // disagree with it by less than a full second.
-      if (coarseSeek || rangeMiss > UI_PHASE_SEEK_MARGIN_MS) {
+      if (coarseSeek) {
         const previous = this.candidate;
         const sameDirection = previous && Math.sign(previous.drift) === Math.sign(drift);
         const expectedNow = previous
@@ -456,20 +522,9 @@ class UiTimeSync {
           sameDirection &&
           previous.playing === playing &&
           Math.abs(uiAtNow - expectedNow) <= UI_CONFIRM_TOLERANCE_MS;
-        if (consistent) {
-          result.positionMs = this._confirmedPosition(previous, observed, now, playing, positionMs, currentPosition, uiAtNow);
-          if (playing && previous.phase && phase && Number.isFinite(result.positionMs)) {
-            // Use the distance from both feasible ranges, not the fairly
-            // arbitrary midpoint, to decide whether to interrupt animation.
-            const common = sharedOcrPhase([previous.phase, phase]);
-            const provenGap = Math.max(common.low - localPhase, localPhase - common.high);
-            if (provenGap < UI_PHASE_HARD_SEEK_GAP_MS) {
-              const nudge = result.positionMs - currentPosition;
-              result.positionMs = currentPosition + Math.max(-UI_PHASE_MAX_NUDGE_MS, Math.min(UI_PHASE_MAX_NUDGE_MS, nudge));
-            }
-          }
-        }
+        if (consistent) result.positionMs = this._confirmedPosition(previous, observed, now, playing, positionMs, currentPosition, uiAtNow);
         if (result.positionMs !== undefined) {
+          result.seek = true;
           this.candidate = null;
           this.lastGoodAt = observedAt;
         } else {
@@ -479,7 +534,7 @@ class UiTimeSync {
       } else {
         this.candidate = null;
         this.lastGoodAt = observedAt;
-        result.positionMs = this._phaseNudge(playing ? phase : null, currentPosition, now, rate);
+        this.phaseSamples = [];
       }
     }
 
@@ -682,6 +737,8 @@ class PlayerService extends EventEmitter {
     this.timelineReliable = false;
     this.smtcTimelineAt = 0;
     this.smtcReceivedAt = 0;
+    this.smtcEvidenceAt = 0;
+    this.ocrSeekAt = 0;
     this.smtcEverAligned = false;
     this.playbackChangedAt = 0;
     this.positionRevision = 0;
@@ -955,11 +1012,12 @@ class PlayerService extends EventEmitter {
   }
 
   _hasCurrentSmtc(now = nowMs()) {
-    return this.timelineReliable && this.smtcReceivedAt > 0 && now - this.smtcReceivedAt <= SMTC_ACTIVE_EVIDENCE_MS;
+    return this.timelineReliable && this.smtcReceivedAt > 0 &&
+      this.smtcEvidenceAt > this.ocrSeekAt && now - this.smtcEvidenceAt <= SMTC_ACTIVE_EVIDENCE_MS;
   }
 
   _pollUiState() {
-    if (!this.track || this._hasCurrentSmtc()) return;
+    if (!this.track) return;
     if (
       this.smct &&
       this.smct.sourceAppId &&
@@ -997,7 +1055,7 @@ class PlayerService extends EventEmitter {
   }
 
   _applyUiSample(sample) {
-    if (!this.track || this._hasCurrentSmtc() || Number(sample.observedAt) < this.uiSettleUntil) return;
+    if (!this.track || Number(sample.observedAt) < this.uiSettleUntil) return;
     const sourceSig = String(sample.captureMethod || sample.source || 'ocr');
     if (this.uiSourceLogged !== sourceSig) {
       this.uiSourceLogged = sourceSig;
@@ -1006,6 +1064,12 @@ class PlayerService extends EventEmitter {
       );
     }
     const now = nowMs();
+    const smtcCurrent = this._hasCurrentSmtc(now);
+    // Legacy samples carry no capture window, and are not strong enough to
+    // contradict a current system reading. Modern OCR can run in parallel.
+    if (smtcCurrent &&
+        (Number(sample.captureStartAt) <= this.smtcEvidenceAt ||
+          !ocrPhase(sample, Number(sample.observedAt), now, this.clock.rate))) return;
     const previousPosition = this.clock.positionAt(now);
     const previousDuration = Math.max(
       Number(this.track.knownDurationMs) || 0,
@@ -1016,13 +1080,15 @@ class PlayerService extends EventEmitter {
       playing: this.rawStatus === 'playing',
       clockPosition: previousPosition,
       playbackRate: this.clock.rate,
+      smtcCurrent,
+      preservePreciseClock: this.smtcEverAligned && this.smtcEvidenceAt > this.ocrSeekAt,
       // A search result can be a preview or a different recording. Only
       // vouched-for duration can suppress the window's duration confirmation.
       knownDurationMs: this.clock.durationMs,
     });
     if (this.uiSync.lastGoodAt === Number(sample.observedAt)) this.iniSync.clearPendingSeek();
     if (!result) return;
-    if (Number.isFinite(result.durationMs)) {
+    if (!smtcCurrent && Number.isFinite(result.durationMs)) {
       // The UI shows whole seconds. Keep one extra second so a fractional final
       // second never makes the local clock hit the old/wrong duration first.
       const targetDuration = Math.max(
@@ -1035,7 +1101,8 @@ class PlayerService extends EventEmitter {
       this.log(`[player] ui event duration ${previousDuration} -> ${targetDuration}ms`);
     }
     if (Number.isFinite(result.positionMs)) {
-      this._syncPosition(result.positionMs, now);
+      if (result.seek) this.ocrSeekAt = Math.max(this.ocrSeekAt, Number(sample.observedAt) || 0);
+      this._syncPosition(result.positionMs, now, result.seek);
       this.log(
         `[player] ui event position ${previousPosition} -> ${Math.round(result.positionMs)}ms`
       );
@@ -1043,10 +1110,11 @@ class PlayerService extends EventEmitter {
     this._maybeRecheckRecording();
   }
 
-  _syncPosition(position, at = nowMs()) {
+  _syncPosition(position, at = nowMs(), forceSeek = false) {
     const previous = this.clock.positionAt(at);
     this.clock.sync(position, at, this.rawStatus === 'playing');
-    if (Math.abs(this.clock.positionAt(at) - previous) > POSITION_JUMP_MS) {
+    const difference = Math.abs(this.clock.positionAt(at) - previous);
+    if (difference > POSITION_JUMP_MS || (forceSeek && difference > 0)) {
       this.positionRevision += 1;
     }
   }
@@ -1080,15 +1148,19 @@ class PlayerService extends EventEmitter {
     if (stamped && (timestamp <= this.smtcTimelineAt ||
         (!this.track.firstTrack && timestamp < this.track.receivedAt - 1000) ||
         (this.smtcEverAligned && timestamp < this.playbackChangedAt - 1000))) return;
+    // A status packet can carry an unpublished pre-seek timeline even though
+    // the file was delivered later. It must not move the lyrics back.
+    if (stamped && timestamp <= this.ocrSeekAt) return;
 
     this.timelineReliable = true;
     this.smtcReceivedAt = receivedAt;
+    this.smtcEvidenceAt = stamped ? Math.min(timestamp, receivedAt) : receivedAt;
     this.smtcEverAligned = true;
     if (stamped) this.smtcTimelineAt = timestamp;
     this.iniSync.clearPendingSeek();
     // Do not let old window pixels override an exact anchor. If SMTC later
     // stops publishing, OCR can verify a seek but not "initially align" again.
-    this.uiSync.discardPending(receivedAt);
+    this.uiSync.discardPending(this.smtcEvidenceAt);
     this.uiSync.trackAdopted = true;
     this.track.knownDurationMs = duration;
     this.clock.setDuration(duration);
@@ -1252,6 +1324,8 @@ class PlayerService extends EventEmitter {
     this.rawStatus = msg.status || 'idle';
     this.timelineReliable = false;
     this.smtcReceivedAt = 0;
+    this.smtcEvidenceAt = 0;
+    this.ocrSeekAt = 0;
     this.smtcEverAligned = false;
     this.playbackChangedAt = receivedAt;
     this.currentSongInfo = null;
@@ -1399,17 +1473,17 @@ class PlayerService extends EventEmitter {
   }
 
   _tryApplyIni() {
-    if (!this.track || this.timelineReliable) return;
+    const now = nowMs();
+    if (!this.track || this._hasCurrentSmtc(now) || this.uiSync.isFresh(now)) return;
     const snap = this.iniReader.read();
     if (!snap || !Number.isFinite(snap.position) || snap.position < 0) return;
     if (!iniTitleMatchesSong(snap.title, this.track)) return;
 
-    const now = nowMs();
     const observedAt = snap.mtimeMs;
     if (!Number.isFinite(observedAt) || observedAt > now + 1000) return;
     // Do not let a delayed file override a freshly aligned visible clock or
     // reuse a checkpoint captured before a newer sample, track or pause/resume.
-    if (this.uiSync.isFresh(now) || observedAt <= Math.max(this.uiSync.lastGoodAt, this.smtcTimelineAt)) return;
+    if (observedAt <= Math.max(this.uiSync.lastGoodAt, this.smtcTimelineAt)) return;
     if (observedAt < this.track.receivedAt && !this.track.firstTrack) return;
     if (observedAt < this.playbackChangedAt && this.playbackChangedAt !== this.track.receivedAt) return;
 
@@ -1708,6 +1782,8 @@ class PlayerService extends EventEmitter {
     this.track = null;
     this.timelineReliable = false;
     this.smtcReceivedAt = 0;
+    this.smtcEvidenceAt = 0;
+    this.ocrSeekAt = 0;
     this.smtcEverAligned = false;
     this.playbackChangedAt = 0;
     this.rawStatus = 'idle';

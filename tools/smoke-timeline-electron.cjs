@@ -197,6 +197,36 @@ test('native Electron: seek while playing, paused or minimized, focus snapshots,
     ocr(60000); await shows('Charlie',2); await instant();
     ocr(1000); await page.waitForTimeout(650);
     ocr(1000); await shows('Charlie',0); await instant();
+
+    // Windows knows the old position but never publishes the new one.
+    // The window's whole-second readings can prove a seek before the initial
+    // SMTC anchor has expired, and an older published sample can't undo it.
+    const oldAnchor=Date.now();
+    bridge('Charlie',2100,'playing',oldAnchor);
+    await shows('Charlie',0);
+    await page.waitForFunction(()=>document.body.classList.contains('is-playing'));
+    await page.waitForTimeout(180); // the first simulated capture must be after the anchor
+    const seekAt=Date.now();
+    for(let i=0;i<5;i++){
+      ocr(Math.floor((62000+Date.now()-seekAt-75)/1000)*1000);
+      await page.waitForTimeout(800);
+      const text=squash((await page.locator('#lyricsLayer .txt.base').allTextContents()).join(''));
+      if(text===squash(sentence('Charlie',2))) break;
+    }
+    await shows('Charlie',2); await instant();
+    assert.ok(Date.now()-oldAnchor<6000,'OCR seek should land before the stale-window timeout');
+    bridge('Charlie',3300,'playing',oldAnchor+100);
+    await page.waitForTimeout(400);
+    await shows('Charlie',2);
+    bridge('Charlie',11950,'paused');
+    await shows('Charlie',0);
+    await page.waitForTimeout(180);
+    ocr(12000);
+    await page.waitForTimeout(800); await shows('Charlie',0);
+    ocr(12000);
+    await page.waitForTimeout(800); await shows('Charlie',0);
+    ocr(12000);
+    await shows('Charlie',1); await instant();
     assert.deepEqual(errors,[]);
   } finally {
     await app.close();
