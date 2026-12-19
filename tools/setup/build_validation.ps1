@@ -41,7 +41,11 @@ git -C $next checkout --detach $env:GITHUB_SHA
 if($LASTEXITCODE -ne 0){throw 'local fixture checkout failed'}
 foreach($file in 'package.json','package-lock.json','tools/setup/launcher.nsi','tools/setup/installer.nsi','tools/setup/build_setup.py'){
     $f=Join-Path $next $file
-    [IO.File]::WriteAllText($f,[IO.File]::ReadAllText($f).Replace('1.0.15','1.0.16'),[Text.UTF8Encoding]::new($false))
+    $fixtureSource=[IO.File]::ReadAllText($f).Replace('1.0.15','1.0.16')
+    # The synthetic N+1 package is never uploaded. Faster compression keeps
+    # feedback short without changing installed bytes or installer safety.
+    if ($file -ceq 'tools/setup/installer.nsi') { $fixtureSource=$fixtureSource.Replace('SetCompressor /SOLID lzma','SetCompressor /SOLID zlib') }
+    [IO.File]::WriteAllText($f,$fixtureSource,[Text.UTF8Encoding]::new($false))
 }
 git -C $next -c 'user.name=Isolated test fixture' -c 'user.email=fixture@localhost' commit -am 'Synthetic N+1 install fixture; NEVER publish'
 if($LASTEXITCODE -ne 0){throw 'could not identify fixture revision'}

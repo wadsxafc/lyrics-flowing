@@ -199,8 +199,9 @@ function Run-StandardUserChecks {
     [IO.File]::WriteAllText($unknown, 'Do not lose this file during an upgrade.')
     $unknownHash = (Get-FileHash -LiteralPath $unknown).Hash
 
-    # A real directory held open without FILE_SHARE_DELETE forbids a same-volume rename.
-    # It emulates an in-use directory without installing any driver or killing another program.
+    # FILE_READ_ATTRIBUTES alone does not register a sharing restriction.
+    # Demonstrate that each new lock actually denies the capability under test
+    # before drawing any conclusion from the installer. Probes never rename/delete.
     Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -208,17 +209,98 @@ using Microsoft.Win32.SafeHandles;
 public static class QAFloatingLyricsDirectory {
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true, ExactSpelling=true)]
     public static extern SafeFileHandle CreateFileW(string p, uint a, uint share, IntPtr s, uint disp, uint flags, IntPtr t);
+    public static int Probe(string p,uint access,uint flags) {
+        using (var h=CreateFileW(p,access,7,IntPtr.Zero,3,flags,IntPtr.Zero)) {
+            int error=Marshal.GetLastWin32Error();
+            return h.IsInvalid ? error : 0;
+        }
+    }
+    [DllImport("user32.dll", ExactSpelling=true)]
+    public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll", ExactSpelling=true)]
+    public static extern bool IsWindowVisible(IntPtr hWnd);
 }
 '@
-    $lock = [QAFloatingLyricsDirectory]::CreateFileW($root,128,3,[IntPtr]::Zero,3,0x02000000,[IntPtr]::Zero)
-    Require (-not $lock.IsInvalid) 'Could not create a real Windows directory-in-use fixture.'
-    try {
-        Require ((Invoke-Native $setup '/S' 175) -ne 0) 'Installer silently replaced the in-use directory.'
+    function Require-OldFiles([string] $Case) {
         $reg = Get-ItemProperty -LiteralPath $arp
-        Require ($reg.DisplayVersion -eq $FromVersion -and (Get-FileHash -LiteralPath $engine).Hash -eq $oldEngineHash -and (Get-FileHash -LiteralPath $info).Hash -eq $oldInfoHash -and (Get-FileHash -LiteralPath $unknown).Hash -eq $unknownHash) 'A failed upgrade damaged the previous registered application.'
+        Require ($reg.DisplayVersion -eq $FromVersion -and $reg.InstallLocation -eq $root -and
+            (Get-FileHash -LiteralPath $engine).Hash -eq $oldEngineHash -and
+            (Get-FileHash -LiteralPath $info).Hash -eq $oldInfoHash -and
+            (Get-FileHash -LiteralPath $unknown).Hash -eq $unknownHash) "Previous installation was changed during $Case."
+    }
+    $dirFlags = 0x02000000 # FILE_FLAG_BACKUP_SEMANTICS opens an actual directory.
+    Require (([QAFloatingLyricsDirectory]::Probe($root,0x10000,$dirFlags)) -eq 0) 'The original directory is already unavailable to its own standard-user worker.'
+    $lock = [QAFloatingLyricsDirectory]::CreateFileW($root,1,3,[IntPtr]::Zero,3,$dirFlags,[IntPtr]::Zero) # FILE_LIST_DIRECTORY, no FILE_SHARE_DELETE
+    Require (-not $lock.IsInvalid) 'Could not obtain the directory listing handle.'
+    try {
+        $denied = [QAFloatingLyricsDirectory]::Probe($root,0x10000,$dirFlags) # DELETE access required for rename; never rename or delete.
+        Require ($denied -eq 32) "Lock witness mismatch: a DELETE-access-only open returned $denied instead of a sharing violation."
+        $code = Invoke-Native $setup '/S' 175
+        Require ($code -eq 32) "Installer did not return its explicit busy code for a genuinely locked directory (exit $code)."
+        Require-OldFiles 'a directory sharing violation'
         foreach ($p in $profileFiles) { Require ((Get-FileHash -LiteralPath $p).Hash -eq $profileHashes[$p]) 'Failure modified a profile sentinel.' }
     } finally { $lock.Dispose() }
-    'PASS: Windows refused a locked-directory change; previous version, registration and profile survived.'
+    Require (([QAFloatingLyricsDirectory]::Probe($root,0x10000,$dirFlags)) -eq 0) 'Directory handle was not released at the end of the fixture.'
+    'PASS: directory DELETE-access probe reported sharing violation 32; Setup refused and all prior files survived.'
+
+    if ($FromVersion -ceq '1.0.14') {
+        $readHandle = [IO.File]::Open($engine,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+        try {
+            $denied = [QAFloatingLyricsDirectory]::Probe($engine,0x40000000,128) # GENERIC_WRITE attempt with no data modification.
+            Require ($denied -eq 32) "Engine write probe returned $denied instead of sharing violation 32."
+            $code = Invoke-Native $setup '/S' 175
+            Require ($code -eq 32) "Setup did not refuse a genuinely locked installed engine file (exit $code)."
+            Require-OldFiles 'an executable-file sharing violation'
+            foreach ($p in $profileFiles) { Require ((Get-FileHash -LiteralPath $p).Hash -eq $profileHashes[$p]) 'A file-lock refusal modified a profile sentinel.' }
+        } finally { $readHandle.Dispose() }
+        'PASS: independently held engine file denied a write-access probe, and Setup preserved the old install and profile.'
+
+        # Launch the actual installed legacy app, not a dummy mutex. Scope the
+        # window/cleanup to the exact process path of this disposable test user.
+        $oldLauncher = $null
+        $oldStateBytes = [IO.File]::ReadAllBytes($windowState)
+        $oldLog = Join-Path $appProfile 'logs\main.log'
+        try {
+            $oldLauncher = Start-Process -FilePath $exe -ArgumentList '--demo --verbose' -PassThru -WindowStyle Hidden
+            Wait-For {
+                $children = @(Get-FixtureEngine $engine | Where-Object { $_.ParentProcessId -eq $oldLauncher.Id })
+                if ($children.Count -ne 1 -or -not (Test-Path -LiteralPath $oldLog)) { return $false }
+                $proc = Get-Process -Id $children[0].ProcessId -ErrorAction SilentlyContinue
+                return ($null -ne $proc -and $proc.MainWindowHandle -ne [IntPtr]::Zero -and
+                    (Get-Content -LiteralPath $oldLog -Raw).Contains('renderer ready'))
+            } 65 'The actual 1.0.14 launcher never produced the expected Electron demo/window.'
+            $oldChild = @(Get-FixtureEngine $engine | Where-Object { $_.ParentProcessId -eq $oldLauncher.Id })[0]
+            $oldProc = Get-Process -Id $oldChild.ProcessId
+            $oldHwnd = $oldProc.MainWindowHandle
+            Require ($oldHwnd -ne [IntPtr]::Zero) 'UI witness does not belong to the installed legacy engine.'
+            [void][QAFloatingLyricsDirectory]::ShowWindowAsync($oldHwnd,0)
+            Wait-For { -not [QAFloatingLyricsDirectory]::IsWindowVisible($oldHwnd) } 10 'Unable to establish the hidden-window legacy fixture.'
+            $realGuard = [Threading.Mutex]::OpenExisting('Local\FiciFloatingLyrics_InstalledSession')
+            $realGuard.Dispose() # only the original launcher now holds the guard
+            $code = Invoke-Native $setup '/S' 175
+            Require ($code -eq 32) "Setup did not refuse the genuinely running, hidden installed legacy app (exit $code)."
+            $again = @(Get-FixtureEngine $engine | Where-Object { $_.ProcessId -eq $oldChild.ProcessId })
+            $oldLauncher.Refresh()
+            Require ($again.Count -eq 1 -and -not $oldLauncher.HasExited) 'Setup terminated or replaced the running legacy app.'
+            Require-OldFiles 'a running legacy application'
+            foreach ($p in @($lyricsFile,$offsetFile)) { Require ((Get-FileHash -LiteralPath $p).Hash -eq $profileHashes[$p]) 'A running-app refusal modified lyrics or alignment.' }
+            'PASS: real 1.0.14 app remained running and hidden; Setup refused instead of replacing or stopping it.'
+        } finally {
+            if ($null -ne $oldLauncher) {
+                foreach ($p in @(Get-FixtureEngine $engine)) {
+                    $seen = Get-CimInstance Win32_Process -Filter ("ProcessId = " + $p.ProcessId)
+                    if ($null -ne $seen -and $seen.ExecutablePath -eq $engine) {
+                        Stop-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
+                    }
+                }
+                Wait-For { @(Get-FixtureEngine $engine).Count -eq 0 } 25 'The disposable legacy demo has not exited.'
+                Require ($oldLauncher.WaitForExit(10000)) 'Legacy launcher did not release its native running guard.'
+            }
+            # The demo may legitimately save its own window geometry. Restore
+            # this isolated synthetic input before testing byte-preserving upgrade.
+            [IO.File]::WriteAllBytes($windowState,$oldStateBytes)
+        }
+    }
 
     # No call to the legacy uninstaller. An ordinary user detects the legacy registered app
     # and upgrades it directly in one Setup invocation.
@@ -255,7 +337,7 @@ if (!eligible(process.execPath) || eligible(path.join(process.env.TEMP,'portable
     Require ($survivors.Count -gt 0) 'Neither the active installation nor its retained sibling backup contains the unknown user file.'
     "PASS: $FromVersion directly upgraded to $ToVersion; registration, installed payload, unknown files, window/crop/LRC/offset all verified."
     $log = Join-Path $appProfile 'logs\main.log'
-    Require (-not (Test-Path -LiteralPath $log)) 'The demo log should not already exist.'
+    $priorLog = if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Raw } else { '' }
     $previousRunAsNode = [Environment]::GetEnvironmentVariable('ELECTRON_RUN_AS_NODE', 'Process')
     $launcher = $null
     try {
@@ -264,6 +346,9 @@ if (!eligible(process.execPath) || eligible(path.join(process.env.TEMP,'portable
         Wait-For {
             if (-not (Test-Path -LiteralPath $log)) { return $false }
             $message = Get-Content -LiteralPath $log -Raw
+            if ($priorLog -and $message.StartsWith($priorLog,[StringComparison]::Ordinal)) {
+                $message = $message.Substring($priorLog.Length)
+            }
             return ($message.Contains('demo driver started') -and $message.Contains('renderer ready'))
         } 60 'The installed Electron demo never reported its real renderer ready.'
         Require (@(Get-FixtureEngine $engine).Count -gt 0) 'Cannot locate the exact installed engine process.'
