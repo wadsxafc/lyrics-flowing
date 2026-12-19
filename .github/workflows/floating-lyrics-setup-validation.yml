@@ -1,0 +1,66 @@
+name: Floating Lyrics 1.0.14 Windows validation
+on:
+  push:
+    branches: [dot/lyrics-setup-ci-v1.0.14]
+permissions:
+  contents: read
+jobs:
+  verify-windows-setup:
+    name: Build and verify Windows setup as a standard user
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      APP_SHA: 'e0f064b61adfe3f64a79f99a3fa0a838806d6200'
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out only the validation branch and its app parent
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Check source and build the portable package and setup
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          if ($env:APP_SHA -notmatch '^[0-9a-f]{40}$') { throw 'A pinned application source commit is required.' }
+          $parents = (git rev-list --parents -n 1 HEAD).Split(' ')
+          if ($LASTEXITCODE -ne 0 -or $parents.Count -ne 2 -or $parents[1] -cne $env:APP_SHA) { throw 'The exact app source is not the workflow commit parent.' }
+          $source = Join-Path $env:RUNNER_TEMP 'verified-app-source'
+          git worktree add --detach $source $env:APP_SHA
+          if ($LASTEXITCODE -ne 0 -or (git -C $source rev-parse HEAD) -cne $env:APP_SHA) { throw 'Application checkout does not match the pinned SHA.' }
+          $dist = Join-Path $env:RUNNER_TEMP 'fici-setup-out'
+          New-Item -ItemType Directory -Path $dist | Out-Null
+          $runtime = Join-Path $env:RUNNER_TEMP 'electron-v37.10.3-win32-x64.zip'
+          $runtimeHash = 'af69b8a4326432a8bf655eb23f808dcff02bcb2555cac9667e72e943f53542e4'
+          Invoke-WebRequest -Uri 'https://github.com/electron/electron/releases/download/v37.10.3/electron-v37.10.3-win32-x64.zip' -OutFile $runtime
+          if ((Get-FileHash -LiteralPath $runtime -Algorithm SHA256).Hash -ne $runtimeHash) { throw 'The official pinned Electron runtime digest differs.' }
+          $oldSetup = Join-Path $dist 'FloatingLyrics-1.0.13-win64-Setup.exe'
+          Invoke-WebRequest -Uri 'https://github.com/wadsxafc/lyrics-flowing/releases/download/v1.0.13/FloatingLyrics-1.0.13-win64-Setup.exe' -OutFile $oldSetup
+          if ((Get-Item -LiteralPath $oldSetup).Length -ne 101670610 -or (Get-FileHash -LiteralPath $oldSetup -Algorithm SHA256).Hash -ne '9cab7df509a206ee1aaa518606322ff4a767bf9f160a2ddbc00d5dc45c8bbaf8') { throw 'The authorized old installation package digest differs.' }
+          $package = Get-Content -LiteralPath (Join-Path $source 'package.json') -Raw | ConvertFrom-Json
+          if ($package.version -cne '1.0.14') { throw 'Application version is not 1.0.14.' }
+          $zipName = 'FloatingLyrics-1.0.14-win64.zip'
+          $zip = Join-Path $dist $zipName
+          python (Join-Path $source 'tools/build-branch-portable.py') $runtime $zip --published-ref $env:APP_SHA
+          if ($LASTEXITCODE -ne 0) { throw 'Portable application build failed.' }
+          $zipHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $nsis = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
+          if (-not $nsis) { $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe' }
+          if (-not (Test-Path -LiteralPath $nsis)) { throw 'The standard runner does not provide NSIS.' }
+          python tools/setup/build_setup.py $zip $dist --makensis $nsis --expected-commit $env:APP_SHA --expected-sha256 $zipHash
+          if ($LASTEXITCODE -ne 0) { throw 'Setup build failed.' }
+      - name: Verify an actual v1.0.13 to v1.0.14 upgrade path and uninstall
+        run: tools/setup/test_windows.ps1 -Dist (Join-Path $env:RUNNER_TEMP 'fici-setup-out')
+      - name: Keep the successfully verified setup for one day
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: verified-floating-lyrics-1.0.14-win64-setup
+          path: |
+            ${{ runner.temp }}/fici-setup-out/FloatingLyrics-1.0.14-win64-Setup.exe
+            ${{ runner.temp }}/fici-setup-out/setup-sha256.txt
+            ${{ runner.temp }}/fici-setup-out/engine-manifest.json
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
