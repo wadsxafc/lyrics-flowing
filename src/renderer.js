@@ -31,7 +31,9 @@
     mode: 'boot', // boot | message | ready
     playing: false,
     localPos: 0,
-    lastFramePerf: performance.now(),
+    localPosAt: performance.now(),
+    playerEvents: 0,
+    lyricEvents: 0,
     lineIndex: -2,
     lineMode: '',
     waiting: false,
@@ -862,8 +864,15 @@
     return window.lyricLayoutTools.activeIndex(ui.lines, position);
   }
 
+  function playerPosition(now = performance.now()) {
+    const elapsed = ui.playing ? Math.max(0, now - ui.localPosAt) : 0;
+    const pos = ui.localPos + elapsed;
+    const duration = Number(ui.player?.durationMs) || 0;
+    return duration > 0 ? Math.min(pos, duration) : pos;
+  }
+
   function lyricPosition() {
-    return ui.localPos + LYRIC_DISPLAY_LEAD_MS;
+    return playerPosition() + LYRIC_DISPLAY_LEAD_MS;
   }
 
   function tokenProgressAt(token, position) {
@@ -924,15 +933,15 @@
     // With a stale/no active token, 'is-waiting' must not remain during play.
   }
 
-  function syncLyricsToPosition() {
+  function syncLyricsToPosition(instant = false) {
     if (ui.mode !== 'ready' || !ui.lines.length) return;
     const position = lyricPosition();
     const active = activeLineIndexAt(position);
     const display = active >= 0 ? active : 0;
     const mode = active >= 0 ? 'active' : 'waiting';
-    if (display !== ui.lineIndex) {
+    if (instant || display !== ui.lineIndex) {
       const line = ui.lines[display];
-      if (line) renderLine(display, line, mode, { instant: false });
+      if (line) renderLine(display, line, mode, { instant });
       return;
     }
     if (mode !== ui.lineMode) {
@@ -953,88 +962,88 @@
     }
   }
 
-  function handlePlayer(nextPlayer, options = {}) {
+  function trackOrder(a, b) {
+    return Number.isSafeInteger(a?.trackRevision) && Number.isSafeInteger(b?.trackRevision)
+      ? Math.sign(a.trackRevision - b.trackRevision) : 0;
+  }
+
+  function sameTrack(a, b) {
+    return !!a && !!b && a.songKey === b.songKey && trackOrder(a, b) === 0;
+  }
+
+  function handlePlayer(nextPlayer) {
     if (!nextPlayer) return;
     const prev = ui.player;
+    if (trackOrder(nextPlayer, prev) < 0) return;
     const now = performance.now();
-    const newSong = !prev || prev.songKey !== nextPlayer.songKey;
+    const newSong = !sameTrack(prev, nextPlayer);
+    if (!newSong && Number.isSafeInteger(nextPlayer.positionRevision) &&
+        Number.isSafeInteger(prev.positionRevision) &&
+        nextPlayer.positionRevision < prev.positionRevision) return;
+    const position = Math.max(0, Number(nextPlayer.positionMs) || 0);
+    const predicted = playerPosition(now);
+    const drift = position - predicted;
+    const playing = nextPlayer.status === 'playing';
+    const hardSeek = !newSong && (Math.abs(drift) > 280 ||
+      (Number.isSafeInteger(nextPlayer.positionRevision) &&
+       nextPlayer.positionRevision !== prev.positionRevision));
 
     if (nextPlayer.coverDataUrl) {
       setCoverImage(nextPlayer.coverDataUrl);
     } else if (nextPlayer.hasCover === false) {
       hideCover();
     }
-
     ui.player = nextPlayer;
-    ui.playing = nextPlayer.status === 'playing';
+    ui.playing = playing;
+    ui.localPosAt = now;
 
+    if (newSong || hardSeek || prev.status !== nextPlayer.status || !playing) {
+      ui.localPos = position;
+    } else {
+      ui.localPos = predicted + (Math.abs(drift) > 10 ? drift * 0.55 : 0);
+    }
     if (newSong) {
-      ui.localPos = Number(nextPlayer.positionMs) || 0;
       ui.lineIndex = -2;
       ui.lineMode = '';
       ui.lines = [];
-      if (nextPlayer.songKey && nextPlayer.songKey !== ui.lyricsForSong) {
-        ui.lyricsForSong = '';
-      }
-      if (!nextPlayer.songKey) {
-        ui.lyricsForSong = '';
-      }
-    } else if (prev.status !== nextPlayer.status) {
-      ui.localPos = Number(nextPlayer.positionMs) || 0;
-    } else if (nextPlayer.status === 'playing') {
-      const drift = (Number(nextPlayer.positionMs) || 0) - ui.localPos;
-      if (Math.abs(drift) > 280) {
-        ui.localPos = Number(nextPlayer.positionMs) || 0;
-      } else if (Math.abs(drift) > 10) {
-        ui.localPos += drift * 0.55;
-      }
-    } else {
-      ui.localPos = Number(nextPlayer.positionMs) || 0;
+      ui.lyricsForSong = '';
     }
 
     document.body.classList.toggle('is-idle', nextPlayer.status === 'idle');
-    document.body.classList.toggle('is-playing', nextPlayer.status === 'playing');
+    document.body.classList.toggle('is-playing', playing);
     document.body.classList.toggle('is-paused', nextPlayer.status === 'paused');
 
     if (nextPlayer.status === 'idle') {
-      ui.pendingLyrics = null;
+      if (trackOrder(ui.pendingLyrics, nextPlayer) <= 0) ui.pendingLyrics = null;
       showIdleMessage(nextPlayer);
       return;
     }
 
     if (newSong) {
-      if (ui.pendingLyrics && ui.pendingLyrics.songKey === nextPlayer.songKey) {
-        const pending = ui.pendingLyrics;
-        applyLyricsEvent(pending, { fromPending: true });
-      } else if (ui.lyricsForSong !== nextPlayer.songKey) {
+      if (sameTrack(ui.pendingLyrics, nextPlayer)) {
+        applyLyricsEvent(ui.pendingLyrics);
+      } else {
+        if (trackOrder(ui.pendingLyrics, nextPlayer) < 0) ui.pendingLyrics = null;
         showMessage('正在寻找歌词', '');
       }
     }
 
-    // A queued lyrics event for this song can be consumed now that the player
-    // metadata is known.
-    if (ui.pendingLyrics && ui.pendingLyrics.songKey && ui.pendingLyrics.songKey === nextPlayer.songKey) {
-      const pending = ui.pendingLyrics;
-      applyLyricsEvent(pending, { fromPending: true });
-    }
-
     if (ui.mode === 'ready' && nextPlayer.songKey === ui.lyricsForSong) {
-      syncLyricsToPosition();
+      syncLyricsToPosition(hardSeek);
     }
   }
 
-  function applyLyricsEvent(lyrics, options = {}) {
+  function applyLyricsEvent(lyrics) {
     if (!lyrics) return;
     const player = ui.player;
     ui.lyrics = lyrics;
-    ui.pendingLyrics = null;
+    if (trackOrder(ui.pendingLyrics, lyrics) <= 0) ui.pendingLyrics = null;
 
     if (lyrics.status === 'ready' && lyrics.lines && lyrics.lines.length) {
       if (player && player.status === 'idle') return;
       if (player && player.songKey && lyrics.songKey !== player.songKey) return;
       ui.lyricsForSong = lyrics.songKey;
       ui.lines = lyrics.lines;
-      ui.localPos = ui.localPos || 0;
       ui.lineIndex = -2;
       retireTokens();
       removeMessageSub();
@@ -1080,26 +1089,17 @@
   function handleLyrics(nextLyrics) {
     if (!nextLyrics) return;
     const player = ui.player;
-    if (!player) {
-      if (nextLyrics.songKey) ui.pendingLyrics = nextLyrics;
-      else if (nextLyrics.status === 'idle') {
-        // Nothing to show until the player arrives.
+    const order = trackOrder(nextLyrics, player);
+    if (order < 0) return;
+    if (!player || order > 0 || (nextLyrics.songKey && !sameTrack(nextLyrics, player))) {
+      // The main process may have already started the next song's lyric fetch,
+      // before publishing its player state. Keep that event, not an older one.
+      if (nextLyrics.songKey && trackOrder(nextLyrics, ui.pendingLyrics) >= 0) {
+        ui.pendingLyrics = nextLyrics;
       }
       return;
     }
-    if (player.songKey && nextLyrics.songKey && nextLyrics.songKey !== player.songKey) {
-      ui.pendingLyrics = nextLyrics;
-      return;
-    }
-    if (player.songKey && !nextLyrics.songKey) {
-      // An idle/stale lyrics event from the previous song. The player state is
-      // authoritative until its matching event arrives.
-      return;
-    }
-    if (!player.songKey && nextLyrics.songKey) {
-      ui.pendingLyrics = nextLyrics;
-      return;
-    }
+    if (player.songKey && !nextLyrics.songKey) return;
     applyLyricsEvent(nextLyrics);
   }
 
@@ -1405,15 +1405,10 @@
   // ---------------------------------------------------------------------------
   // Animation loop and resizing
   // ---------------------------------------------------------------------------
-  function frame(now) {
-    const dt = clamp(now - ui.lastFramePerf, 0, 500);
-    ui.lastFramePerf = now;
-    // A paused seek still updates via handlePlayer; an idle frame has
-    // nothing to advance or highlight.
-    if (ui.playing) {
-      ui.localPos += dt;
-      if (ui.mode === 'ready') syncLyricsToPosition();
-    }
+  function frame() {
+    // Each frame projects from the latest anchor. The first frame after a
+    // pause, background scheduling or seek must not replay the previous delta.
+    if (ui.playing && ui.mode === 'ready') syncLyricsToPosition();
     requestAnimationFrame(frame);
   }
 
@@ -1461,7 +1456,7 @@
   function lyricsEquivalent(current, next) {
     if (current === next) return true;
     if (!current || !next) return false;
-    if (current.songKey !== next.songKey || current.status !== next.status) return false;
+    if (!sameTrack(current, next) || current.status !== next.status || current.source !== next.source) return false;
     if ((current.message || '') !== (next.message || '')) return false;
     const a = current.lines || [];
     const b = next.lines || [];
@@ -1474,17 +1469,18 @@
     );
   }
 
-  function applyBootState(boot) {
+  function applyBootState(boot, from) {
     if (!boot) return;
     if (boot.settings) applySettings(boot.settings);
     if (boot.window) applyWindowState(boot.window);
-    if (boot.player) handlePlayer(boot.player);
+    // Focus can request a snapshot just before the stream delivers new data.
+    // A late reply may fill a gap, but must never rewind that stream.
+    if (boot.player && from.player === ui.playerEvents) handlePlayer(boot.player);
     // Do not rebuild the same lyrics on every focus; that would replay the
     // line's entrance animation. Only apply them when they actually differ,
     // and never replace loaded lyrics for this song with a stale loading state.
-    if (boot.lyrics) {
-      const sameSong = !!(ui.lyrics && boot.lyrics.songKey &&
-        ui.lyrics.songKey === boot.lyrics.songKey);
+    if (boot.lyrics && from.lyrics === ui.lyricEvents) {
+      const sameSong = sameTrack(ui.lyrics, boot.lyrics);
       const staleLoading = sameSong && ui.lyrics.status === 'ready' && boot.lyrics.status !== 'ready';
       if (!staleLoading && !lyricsEquivalent(ui.lyrics, boot.lyrics)) {
         handleLyrics(boot.lyrics);
@@ -1492,15 +1488,17 @@
     }
   }
 
-  function refreshFromMain() {
-    if (!ui.bootstrapped || !window.lyricWindow) return;
+  function requestCurrentState() {
+    if (!window.lyricWindow) return;
     if (typeof window.lyricWindow.getInitialState !== 'function') return;
     const seq = ++ui.refreshSeq;
+    const from = { player: ui.playerEvents, lyrics: ui.lyricEvents };
     window.lyricWindow
       .getInitialState()
       .then((boot) => {
         if (!boot || seq !== ui.refreshSeq) return;
-        applyBootState(boot);
+        ui.bootstrapped = true;
+        applyBootState(boot, from);
       })
       .catch(() => {});
   }
@@ -1514,21 +1512,22 @@
 
   function wireIpc() {
     if (!window.lyricWindow) return;
-    window.lyricWindow.onPlayer(handlePlayer);
-    window.lyricWindow.onLyrics(handleLyrics);
+    window.lyricWindow.onPlayer((state) => { ui.playerEvents += 1; handlePlayer(state); });
+    window.lyricWindow.onLyrics((state) => { ui.lyricEvents += 1; handleLyrics(state); });
+    if (typeof window.lyricWindow.onPlaybackSnapshot === 'function') {
+      window.lyricWindow.onPlaybackSnapshot((snapshot) => {
+        const from = { player: ++ui.playerEvents, lyrics: ++ui.lyricEvents };
+        ui.bootstrapped = true;
+        applyBootState(snapshot, from);
+      });
+    }
     if (typeof window.lyricWindow.onSettings === 'function') {
       window.lyricWindow.onSettings(applySettings);
     }
     if (typeof window.lyricWindow.onWindowState === 'function') {
       window.lyricWindow.onWindowState(applyWindowState);
     }
-    window.lyricWindow
-      .getInitialState()
-      .then((boot) => {
-        ui.bootstrapped = true;
-        applyBootState(boot);
-      })
-      .catch(() => {});
+    requestCurrentState();
   }
 
   function init() {
@@ -1543,14 +1542,14 @@
       // Clicking an inactive window is a focus gesture, not a layout toggle.
       if (!ui.windowActive) ui.ignoreLayoutClickUntil = performance.now() + 280;
       ui.windowActive = true;
-      refreshFromMain();
+      if (ui.bootstrapped) requestCurrentState();
     });
     window.addEventListener('blur', () => {
       ui.windowActive = false;
       cancelCoverPress();
     });
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) refreshFromMain();
+      if (!document.hidden && ui.bootstrapped) requestCurrentState();
     });
     appEl.addEventListener('pointerdown', onCoverPointerDown);
     appEl.addEventListener('lostpointercapture', finishCoverPress);

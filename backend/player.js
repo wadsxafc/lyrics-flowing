@@ -4,8 +4,8 @@
  * Playback integration for the KuGou desktop app.
  *
  * Data sources:
- *  1. Windows SMTC (via backend/smtc_bridge.py) — song metadata, artwork, play/pause.
- *     KuGou currently does not publish a timeline through SMTC.
+ *  1. Windows SMTC (via backend/smtc_bridge.py) — metadata, artwork, play/pause,
+ *     and an absolute timeline if the player publishes one.
  *  2. KuGou's visible bottom player clock (via backend/kugou_ui_ocr.py) —
  *     PrintWindow captures the main window without activating it, and Windows
  *     OCR reads its "mm:ss / mm:ss" display. If UIPI denies PrintWindow (a
@@ -42,10 +42,10 @@ const CHECKPOINT_DEFAULT_LEAD_MS = 3000;
 const CHECKPOINT_LEAD_MAX_MS = 8000;
 // Read from KuGou's visible bottom player clock via backend/kugou_ui_ocr.py.
 // The clock is shown as whole seconds, so centre it and only use it to correct
-// real discontinuities (seeks) or clearly different track durations. Small
-// sub-second rounding differences must never move the smooth local clock.
+// confirmed discontinuities (seeks) or clearly different track durations.
+// Require a full second of drift across two samples to ignore normal rounding.
 const UI_TIME_BIAS_MS = 500;
-const UI_POSITION_TOLERANCE_MS = 2000;
+const UI_POSITION_TOLERANCE_MS = 1000;
 const UI_CONFIRM_TOLERANCE_MS = 1500;
 const UI_SAMPLE_MAX_AGE_MS = 4000;
 const UI_DURATION_TOLERANCE_MS = 1000;
@@ -54,6 +54,7 @@ const UI_DURATION_SAFETY_MS = 1000;
 // track.  A new SMTC track can briefly coexist with the old window clock; give
 // Kugou's UI a moment to catch up before trusting an OCR sample.
 const UI_TRACK_SETTLE_MS = 3000;
+const POSITION_JUMP_MS = 280;
 const MATCH_DURATION_TOLERANCE_MS = 15000;
 const LYRICS_CACHE_VERSION = 4;
 const LYRICS_RETRY_MS = 10000;
@@ -130,6 +131,7 @@ class PlaybackClock {
     this.anchorPos = Math.max(0, Number(pos) || 0);
     this.anchorAt = at;
     this.playing = !!playing;
+    this.durationMs = 0;
   }
 
   sync(pos, at = nowMs(), playing = null) {
@@ -165,21 +167,24 @@ class IniCheckpointSync {
     this.position = null;
     this.localAt = 0;
     this.leadMs = 0;
+    this.clearPendingSeek();
+  }
+
+  clearPendingSeek() {
     this.seekDirection = 0;
     this.seekConfirmations = 0;
   }
 
-  observe(songKey, position, localAt, playing = true) {
+  observe(songKey, position, localAt, playing = true, allowAdoption = true) {
     if (this.songKey === songKey && this.position === position) return null;
 
     if (this.songKey !== songKey || this.position === null) {
-      this.seekDirection = 0;
-      this.seekConfirmations = 0;
+      this.clearPendingSeek();
       // If the checkpoint is ahead of the fresh local clock, the app probably
       // started (or reconnected) while this song was already playing. Adopt it
       // with the known KuGou checkpoint write-delay compensation. While paused,
       // that delay is not observable, so avoid jumping ahead of the paused UI.
-      if (position > localAt + CHECKPOINT_ADOPT_AHEAD_MS) {
+      if (allowAdoption && position > localAt + CHECKPOINT_ADOPT_AHEAD_MS) {
         this.leadMs = playing ? CHECKPOINT_DEFAULT_LEAD_MS : 0;
         const target = position + this.leadMs;
         this.songKey = songKey;
@@ -189,7 +194,7 @@ class IniCheckpointSync {
       }
       // Normal track start: keep the local timeline running from zero. Remember
       // how far KuGou's checkpoint trails it for adoption/seek targets.
-      this.leadMs = Math.min(CHECKPOINT_LEAD_MAX_MS, Math.max(0, localAt - position));
+      this.leadMs = playing ? Math.min(CHECKPOINT_LEAD_MAX_MS, Math.max(0, localAt - position)) : 0;
       this.songKey = songKey;
       this.position = position;
       this.localAt = localAt;
@@ -200,7 +205,8 @@ class IniCheckpointSync {
     // continuously running local clock. Normal KuGou save-lag jitter is a few
     // seconds and must NOT move the local clock. Only a large difference that
     // persists across consecutive checkpoints is treated as a real seek.
-    const deviation = position + this.leadMs - localAt;
+    const lead = playing ? this.leadMs : 0;
+    const deviation = position + lead - localAt;
     const direction = Math.abs(deviation) >= CHECKPOINT_SEEK_DEVIATION_MS
       ? Math.sign(deviation)
       : 0;
@@ -216,25 +222,22 @@ class IniCheckpointSync {
       }
       if (this.seekConfirmations >= CHECKPOINT_SEEK_CONFIRMATIONS) {
         sync = true;
-        // Add the learned checkpoint delay so a real seek is not left behind.
-        target = Math.max(0, position + this.leadMs);
+        // Saved positions can lag moving playback, but a pause does not move.
+        target = Math.max(0, position + lead);
       }
     } else {
-      this.seekDirection = 0;
-      this.seekConfirmations = 0;
-      // Steady playback: trust the continuously advancing local timeline, but
-      // keep refining how late KuGou's saved positions are.
-      const sampleLead = Math.min(CHECKPOINT_LEAD_MAX_MS, Math.max(0, localAt - position));
-      this.leadMs += (sampleLead - this.leadMs) * 0.5;
+      this.clearPendingSeek();
+      // Steady playback: keep refining how late KuGou's saved positions are.
+      if (playing) {
+        const sampleLead = Math.min(CHECKPOINT_LEAD_MAX_MS, Math.max(0, localAt - position));
+        this.leadMs += (sampleLead - this.leadMs) * 0.5;
+      }
     }
 
     this.songKey = songKey;
     this.position = position;
     this.localAt = sync ? target : localAt;
-    if (sync) {
-      this.seekDirection = 0;
-      this.seekConfirmations = 0;
-    }
+    if (sync) this.clearPendingSeek();
     return { sync, position: target, leadMs: this.leadMs, mismatch: deviation, first: false, adopted: false };
   }
 }
@@ -245,11 +248,21 @@ class UiTimeSync {
   }
 
   reset(now = 0) {
+    this.trackAdopted = false;
+    this.lastGoodAt = 0;
+    this.lastObservedAt = 0;
+    this.discardPending(now);
+  }
+
+  discardPending(now = this.lastObservedAt) {
     this.candidate = null;
     this.durationCandidate = null;
     this.initialCandidate = null;
-    this.trackAdopted = false;
-    this.lastObservedAt = Number(now) || 0;
+    this.lastObservedAt = Math.max(this.lastObservedAt, Number(now) || 0);
+  }
+
+  isFresh(now) {
+    return this.lastGoodAt > 0 && now - this.lastGoodAt <= UI_SAMPLE_MAX_AGE_MS;
   }
 
   /**
@@ -261,21 +274,22 @@ class UiTimeSync {
     if (!sample || !sample.ok || !context) return null;
     const observedAt = Number(sample.observedAt) || 0;
     const now = Number(context.now) || 0;
+    const positionMs = sample.positionMs;
+    if (!Number.isFinite(positionMs) || positionMs < 0) return null;
     if (!observedAt || observedAt <= this.lastObservedAt) return null;
     if (observedAt > now + 1000) return null;
     if (now - observedAt > UI_SAMPLE_MAX_AGE_MS) {
-      this.candidate = null;
-      this.initialCandidate = null;
-      this.lastObservedAt = observedAt;
+      this.discardPending(observedAt);
       return null;
     }
+    if (observedAt - this.lastObservedAt > UI_SAMPLE_MAX_AGE_MS) this.discardPending();
     this.lastObservedAt = observedAt;
 
     const playing = !!context.playing;
     const currentPosition = Math.max(0, Number(context.clockPosition) || 0);
     const knownDuration = Math.max(0, Number(context.knownDurationMs) || 0);
     const uiDuration = Number(sample.durationMs) || 0;
-    const uiAtSample = Math.max(0, Number(sample.positionMs) || 0) + UI_TIME_BIAS_MS;
+    const uiAtSample = positionMs + UI_TIME_BIAS_MS;
     const uiAtNow = uiAtSample + (playing ? Math.max(0, now - observedAt) : 0);
     const result = {};
 
@@ -297,7 +311,7 @@ class UiTimeSync {
     if (!this.trackAdopted) {
       // Align once to the live window clock when a track (or the OCR source)
       // first becomes available.  This removes a persistent sub-2s offset that
-      // the normal "only correct large seeks" rule would otherwise keep.
+      // the normal dead zone around the whole-second display would keep.
       const previous = this.initialCandidate;
       const expectedNow = previous
         ? previous.uiAtSample +
@@ -311,13 +325,14 @@ class UiTimeSync {
         result.positionMs = uiAtNow;
         this.trackAdopted = true;
         this.initialCandidate = null;
+        this.lastGoodAt = observedAt;
       } else {
         this.initialCandidate = { observedAt, uiAtSample, playing };
       }
       this.candidate = null;
     } else {
       const drift = uiAtNow - currentPosition;
-      if (Math.abs(drift) > UI_POSITION_TOLERANCE_MS) {
+      if (Math.abs(drift) >= UI_POSITION_TOLERANCE_MS) {
         const previous = this.candidate;
         const sameDirection = previous && Math.sign(previous.drift) === Math.sign(drift);
         const expectedNow = previous
@@ -332,6 +347,7 @@ class UiTimeSync {
         if (consistent) {
           result.positionMs = uiAtNow;
           this.candidate = null;
+          this.lastGoodAt = observedAt;
         } else {
           this.candidate = {
             observedAt,
@@ -342,6 +358,7 @@ class UiTimeSync {
         }
       } else {
         this.candidate = null;
+        this.lastGoodAt = observedAt;
       }
     }
 
@@ -423,10 +440,20 @@ class KugouIniReader {
 
 function iniTitleMatchesSong(iniTitle, track) {
   if (!iniTitle || !track) return false;
-  const iniNorm = normalizeKeyPart(iniTitle);
-  const titleNorm = normalizeKeyPart(track.title);
-  if (!iniNorm || !titleNorm) return false;
-  return iniNorm.includes(titleNorm);
+  const text = clean(iniTitle).normalize('NFKC');
+  const title = normalizeKeyPart(track.title);
+  const artist = normalizeKeyPart(track.artist);
+  if (!title || !text) return false;
+  if (normalizeKeyPart(text) === title) return true;
+  // KuGou also writes "Artist - Title". Compare the entire title, not a
+  // substring ("Bus" is not "Last Bus"), preserving dashes in the title.
+  for (const delimiter of text.matchAll(/\s+[-–—]\s+/gu)) {
+    if (normalizeKeyPart(text.slice(delimiter.index + delimiter[0].length)) !== title) continue;
+    const prefix = text.slice(0, delimiter.index);
+    if (!artist || normalizeKeyPart(prefix) === artist ||
+        prefix.split(/[、,，&;；/]/u).some(name => normalizeKeyPart(name) === artist)) return true;
+  }
+  return false;
 }
 
 class LyricsDiskCache {
@@ -502,6 +529,7 @@ class PlayerService extends EventEmitter {
     this.uiStateFile = path.join(this.cacheDir, `ui-state-${process.pid}.json`);
     this.bridgeLogFile = path.join(this.cacheDir, 'bridge.log');
     this.lastBridgeHash = '';
+    this.lastBridgeSequence = 0;
     this.lastUiHash = '';
 
     this.clock = new PlaybackClock();
@@ -518,7 +546,12 @@ class PlayerService extends EventEmitter {
     this.lastBridgeStatus = '';
     this.missingTitleSince = 0;
     this.track = null;
+    this.trackRevision = 0;
     this.timelineReliable = false;
+    this.smtcTimelineAt = 0;
+    this.smtcEverAligned = false;
+    this.playbackChangedAt = 0;
+    this.positionRevision = 0;
     this.stoppedSince = 0;
 
     this.coverBuffer = null;
@@ -608,6 +641,8 @@ class PlayerService extends EventEmitter {
       connected: this.bridgeReady,
       connectionError: this.bridgeReady ? '' : this.bridgeError || '',
       positionMs: this.track ? this.clock.positionAt(now) : 0,
+      positionRevision: this.positionRevision,
+      trackRevision: this.trackRevision,
       durationMs: this.track ? Math.max(this.clock.durationMs, this.track.knownDurationMs || 0) : 0,
       coverVersion: this.coverVersion,
       hasCover: !!this.coverBuffer,
@@ -631,6 +666,7 @@ class PlayerService extends EventEmitter {
   _emitLyrics(payload) {
     this.lyricsView = {
       songKey: payload.songKey || '',
+      trackRevision: this.trackRevision,
       status: payload.status || 'idle',
       lines: Array.isArray(payload.lines) ? payload.lines : [],
       source: payload.source || '',
@@ -650,6 +686,7 @@ class PlayerService extends EventEmitter {
       fs.rmSync(this.uiStateFile, { force: true });
     } catch { /* ignore */ }
     this.lastBridgeHash = '';
+    this.lastBridgeSequence = 0;
     this.lastUiHash = '';
     const args = [
       '-u',
@@ -745,7 +782,7 @@ class PlayerService extends EventEmitter {
     if (
       this.smct &&
       this.smct.sourceAppId &&
-      !/kugou/i.test(String(this.smct.sourceAppId))
+      !/kugou|kgmusic/i.test(String(this.smct.sourceAppId))
     ) {
       return;
     }
@@ -779,7 +816,7 @@ class PlayerService extends EventEmitter {
   }
 
   _applyUiSample(sample) {
-    if (!this.track || this.timelineReliable) return;
+    if (!this.track || this.timelineReliable || Number(sample.observedAt) < this.uiSettleUntil) return;
     const sourceSig = String(sample.captureMethod || sample.source || 'ocr');
     if (this.uiSourceLogged !== sourceSig) {
       this.uiSourceLogged = sourceSig;
@@ -799,6 +836,7 @@ class PlayerService extends EventEmitter {
       clockPosition: previousPosition,
       knownDurationMs: previousDuration,
     });
+    if (this.uiSync.lastGoodAt === Number(sample.observedAt)) this.iniSync.clearPendingSeek();
     if (!result) return;
     if (Number.isFinite(result.durationMs)) {
       // The UI shows whole seconds. Keep one extra second so a fractional final
@@ -813,12 +851,54 @@ class PlayerService extends EventEmitter {
       this.log(`[player] ui event duration ${previousDuration} -> ${targetDuration}ms`);
     }
     if (Number.isFinite(result.positionMs)) {
-      this.clock.sync(result.positionMs, now, this.rawStatus === 'playing');
+      this._syncPosition(result.positionMs, now);
       this.log(
         `[player] ui event position ${previousPosition} -> ${Math.round(result.positionMs)}ms`
       );
     }
     this._maybeRecheckMatchForDuration();
+  }
+
+  _syncPosition(position, at = nowMs()) {
+    const previous = this.clock.positionAt(at);
+    this.clock.sync(position, at, this.rawStatus === 'playing');
+    if (Math.abs(this.clock.positionAt(at) - previous) > POSITION_JUMP_MS) {
+      this.positionRevision += 1;
+    }
+  }
+
+  _applySmtcTimeline(msg, receivedAt) {
+    // A session may provide a duration without providing a useful position.
+    // Legacy bridge messages represented a reading at reception instead.
+    const duration = Number(msg.durationMs) || 0;
+    const stamped = Object.hasOwn(msg, 'timelineUpdatedAt');
+    const timestamp = msg.timelineUpdatedAt;
+    const playing = this.rawStatus === 'playing';
+    if (
+      !Number.isFinite(duration) || duration <= 0 ||
+      !Number.isFinite(msg.positionMs) || msg.positionMs < 0 ||
+      (stamped && (!Number.isFinite(timestamp) || timestamp <= 0 ||
+        timestamp > receivedAt + 1000 ||
+        (playing && receivedAt - timestamp > duration + 1000)))
+    ) {
+      this.timelineReliable = false;
+      return;
+    }
+    // A later metadata/status poll may carry exactly the same timestamp. Its
+    // position is from then, not now; keep the running clock, not the stale value.
+    if (stamped && (timestamp <= this.smtcTimelineAt ||
+        (!this.track.firstTrack && timestamp < this.track.receivedAt - 1000) ||
+        (this.smtcEverAligned && timestamp < this.playbackChangedAt - 1000))) return;
+
+    this.timelineReliable = true;
+    this.smtcEverAligned = true;
+    if (stamped) this.smtcTimelineAt = timestamp;
+    this.iniSync.clearPendingSeek();
+    this.track.knownDurationMs = duration;
+    this.clock.setDuration(duration);
+    this.actualDurationMs = duration;
+    const elapsed = stamped && playing ? Math.max(0, receivedAt - timestamp) : 0;
+    this._syncPosition(Math.min(duration, msg.positionMs + elapsed), receivedAt);
   }
 
   _maybeRecheckMatchForDuration() {
@@ -871,13 +951,16 @@ class PlayerService extends EventEmitter {
   }
 
   _onBridgeState(msg) {
+    if (Number.isSafeInteger(msg.bridgeSequence)) {
+      if (msg.bridgeSequence <= this.lastBridgeSequence) return;
+      this.lastBridgeSequence = msg.bridgeSequence;
+    }
     const receivedAt = nowMs();
     if (this.bridgeRestartDelay > 1500) this.bridgeRestartDelay = 1500; // recovered
     this.bridgeReady = true;
     this.bridgeError = '';
     this.smct = msg;
     this.rawNote = msg.note || '';
-    this.timelineReliable = Number(msg.durationMs) > 0;
 
     const title = clean(msg.title);
     const artist = clean(msg.artist);
@@ -916,7 +999,8 @@ class PlayerService extends EventEmitter {
 
     if (!this.track || !isLikelySameTrack(this.track, { title, artist, album })) {
       this._beginTrack({ title, artist, album }, msg, receivedAt);
-    } else if (this.track) {
+      this._applyBridgeStatus(status, receivedAt);
+    } else {
       // Metadata can be filled in slightly after the first title appears,
       // and the featured-artist string can be corrected shortly after that.
       // Both are the same song, so keep the existing local clock.
@@ -933,21 +1017,11 @@ class PlayerService extends EventEmitter {
           this.log('[player] could not promote local lyric metadata; previous copy preserved');
         }
       }
+      this._applyBridgeStatus(status, receivedAt);
+      this._applySmtcTimeline(msg, receivedAt);
       if (msg.coverBase64 || msg.coverHash) this._applyBridgeCover(msg, receivedAt);
-      if (this.timelineReliable) {
-        if (msg.durationMs > 0) {
-          this.track.knownDurationMs = Math.max(this.track.knownDurationMs || 0, Number(msg.durationMs) || 0);
-          this.clock.setDuration(this.track.knownDurationMs);
-          this.actualDurationMs = Number(msg.durationMs) || this.actualDurationMs;
-        }
-        // Only Kugou's INI checkpoint is authoritative on this platform;
-        // other players that expose a timeline benefit from this path too.
-        const playing = status === 'playing';
-        this.clock.sync(Number(msg.positionMs) || 0, receivedAt, playing);
-      }
     }
 
-    this._applyBridgeStatus(status, receivedAt);
     this._tryApplyIni();
     this._emitPlayer();
     this._maybeRecheckMatchForDuration();
@@ -958,7 +1032,8 @@ class PlayerService extends EventEmitter {
     this._stopRetryTimer();
     this.stoppedSince = 0;
     this.stoppedTimer = null;
-    this.uiSettleUntil = this.uiEverHadTrack ? receivedAt + UI_TRACK_SETTLE_MS : 0;
+    const firstTrack = !this.uiEverHadTrack;
+    this.uiSettleUntil = firstTrack ? 0 : receivedAt + UI_TRACK_SETTLE_MS;
     this.uiEverHadTrack = true;
     this.uiSourceLogged = '';
 
@@ -967,21 +1042,26 @@ class PlayerService extends EventEmitter {
       artist: meta.artist,
       album: meta.album,
       songKey: makeSongKey(meta),
-      knownDurationMs: Number(msg.durationMs) || 0,
+      knownDurationMs: 0,
+      receivedAt,
+      firstTrack,
     };
     this.track = track;
+    this.trackRevision += 1;
     this.rawStatus = msg.status || 'idle';
-    this.timelineReliable = Number(msg.durationMs) > 0;
+    this.timelineReliable = false;
+    this.smtcEverAligned = false;
+    this.playbackChangedAt = receivedAt;
     this.currentSongInfo = null;
-    this.actualDurationMs = Number(msg.durationMs) || 0;
+    this.actualDurationMs = 0;
     this.durationRetryDone = false;
     this.missingTitleSince = 0;
     this.iniSync.reset();
     this.uiSync.reset(receivedAt);
 
     const playing = this.rawStatus === 'playing';
-    this.clock.reset(this.timelineReliable ? Number(msg.positionMs) || 0 : 0, receivedAt, playing);
-    if (track.knownDurationMs) this.clock.setDuration(track.knownDurationMs);
+    this.clock.reset(0, receivedAt, playing);
+    this._applySmtcTimeline(msg, receivedAt);
 
     // Keep the previous artwork on screen until new artwork is known, but
     // don't show the previous album's cover for a new song with no artwork.
@@ -1056,6 +1136,7 @@ class PlayerService extends EventEmitter {
 
   _applyBridgeStatus(status, at) {
     if (!this.track) return;
+    const wasPlaying = this.clock.playing;
     if (status !== this.lastBridgeStatus) {
       this.log('[player] bridge status', `${this.lastBridgeStatus || '?'} -> ${status}`);
       this.lastBridgeStatus = status;
@@ -1081,6 +1162,11 @@ class PlayerService extends EventEmitter {
         this.clock.setPlaying(false, at);
       }
     }
+    if (wasPlaying !== this.clock.playing) {
+      this.playbackChangedAt = at;
+      this.uiSync.discardPending(at);
+      this.iniSync.clearPendingSeek();
+    }
   }
 
   _tick() {
@@ -1103,17 +1189,28 @@ class PlayerService extends EventEmitter {
     if (!snap || !Number.isFinite(snap.position) || snap.position < 0) return;
     if (!iniTitleMatchesSong(snap.title, this.track)) return;
 
-    const localAt = this.clock.positionAt(snap.mtimeMs);
+    const now = nowMs();
+    const observedAt = snap.mtimeMs;
+    if (!Number.isFinite(observedAt) || observedAt > now + 1000) return;
+    // Do not let a delayed file override a freshly aligned visible clock or
+    // reuse a checkpoint captured before a newer sample, track or pause/resume.
+    if (this.uiSync.isFresh(now) || observedAt <= Math.max(this.uiSync.lastGoodAt, this.smtcTimelineAt)) return;
+    if (observedAt < this.track.receivedAt && !this.track.firstTrack) return;
+    if (observedAt < this.playbackChangedAt && this.playbackChangedAt !== this.track.receivedAt) return;
+
+    const localAt = this.clock.positionAt(observedAt);
+    const playing = this.rawStatus === 'playing';
     const result = this.iniSync.observe(
       this.track.songKey,
       snap.position,
       localAt,
-      this.rawStatus === 'playing'
+      playing,
+      !this.uiSync.lastGoodAt && !this.smtcEverAligned
     );
     if (!result) return;
 
     if (result.sync) {
-      this.clock.sync(result.position, snap.mtimeMs, this.rawStatus === 'playing');
+      this._syncPosition(result.position + (playing ? Math.max(0, now - observedAt) : 0), now);
       this.log(
         '[player] checkpoint sync',
         result.adopted ? 'adopted-in-progress' : 'seek',
@@ -1250,13 +1347,13 @@ class PlayerService extends EventEmitter {
           }
           return;
         }
+        if (!this._isCurrent(track, token)) return;
         this.cache.set(track, {
           title: track.title,
           artist: track.artist,
           songInfo: songInfo || result.matchedSong || null,
           result,
         });
-        if (!this._isCurrent(track, token)) return;
         this.currentSongInfo = songInfo || result.matchedSong || null;
         this.lyricsRetryCount = 0;
         this._applyLyricsResult(track, result, songInfo || result.matchedSong || null, token);
@@ -1372,7 +1469,11 @@ class PlayerService extends EventEmitter {
   _clearTrack() {
     this._abortFetch();
     this._stopRetryTimer();
+    if (this.track) this.trackRevision += 1;
     this.track = null;
+    this.timelineReliable = false;
+    this.smtcEverAligned = false;
+    this.playbackChangedAt = 0;
     this.rawStatus = 'idle';
     this.rawNote = '';
     this.smct = null;

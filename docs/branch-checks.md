@@ -17,3 +17,10 @@
 - **Windows 私有构建**：用 Python 3.11+ 运行 `python tools/build-branch-portable.py electron-v37.10.3-win32-x64.zip FloatingLyrics-win64.zip`。输入是版本锁定且按官方摘要核验的 Electron Windows x64 压缩包。解压后先用 `Open-Demo.cmd`（无需安装或账号），正常酷狗模式用 `Open-Player.cmd`。两个入口都使用独立的体验配置目录。
 
 原生界面验收采用 Electron 的离线 Demo，浏览器采用虚拟播放时钟；两者都不是 Windows 真机酷狗、SMTC 或 OCR 验证。没有承诺电量、网络匹配正确率或真实音画延迟改善。离线导入靠播放器给出的曲名、歌手、专辑区分版本；若这些字段完全相同，软件无法从中推断录音版本。
+
+
+## 进度跳转与快速切歌
+
+- 正常版：打开酷狗和浮词；酷狗不最小化。播放时快进一段、后退同一段；暂停后往前后各拖一次；再快速切两首。单独最小化浮词，趁它隐藏时拖进度或切歌，恢复后也应显示当前位置。有明确新时间时浮词直接出目标句；新歌未加载时应显示“正在寻找歌词”，不会显示上首的词。用本地 LRC 核对时请选相同录音版本，文件固有的时间偏移和拖动不同步是两类问题。
+- 模拟验证（不读取设备或账号）：npm test 运行时钟/乱序/缓存回归；用 ELECTRON_PATH 指定可运行的 Electron、PLAYWRIGHT_MODULE 指向 Playwright（如未安装在当前环境），然后运行 node --test tools/smoke-timeline-electron.cjs。这个 Electron 试验实际使用主进程、原生窗口隐藏/最小化、进程间通信和渲染层，只以合成 SMTC/OCR 文件代替 Windows 的输入，不属于 Windows 酷狗真机联调。
+- SMTC 的 position 是 LastUpdatedTime 那一刻的位置，不是每次读取时的即时位置：[Microsoft Learn 文档](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssessiontimelineproperties)。过时或重复的锚点不会重放。窗口 OCR 每轮看到的是整秒；缺少 SMTC 且 OCR 不可用时，无法承诺立即重新同步。

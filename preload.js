@@ -12,6 +12,7 @@ function subscribe(channel, callback) {
 contextBridge.exposeInMainWorld('lyricWindow', {
   onPlayer: (callback) => subscribe('player:state', callback),
   onLyrics: (callback) => subscribe('lyrics:state', callback),
+  onPlaybackSnapshot: (callback) => subscribe('app:playback-snapshot', callback),
   onSettings: (callback) => subscribe('settings:state', callback),
   onWindowState: (callback) => subscribe('window:state', callback),
   getInitialState: () => ipcRenderer.invoke('app:get-state'),

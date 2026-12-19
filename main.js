@@ -619,6 +619,17 @@ function sendPlayerState(state) {
   sendToRenderer('player:state', enrichPlayerState(state, false));
 }
 
+function playbackSnapshot(forceCover = false) {
+  return {
+    player: service ? enrichPlayerState(service.getPlayerState(), forceCover) : null,
+    lyrics: activeLyrics || (service && service.getLyricsState ? service.getLyricsState() : null),
+  };
+}
+
+function sendPlaybackSnapshot() {
+  if (service && rendererReady) sendToRenderer('app:playback-snapshot', playbackSnapshot());
+}
+
 function updateTrayTooltip(state) {
   if (!tray) return;
   let tip = '浮词';
@@ -759,13 +770,13 @@ function createWindow() {
   mainWindow.on('show', () => {
     refreshTrayMenu();
     sendWindowState();
-    if (service && rendererReady) sendPlayerState(service.getPlayerState());
+    sendPlaybackSnapshot();
   });
   mainWindow.on('hide', refreshTrayMenu);
   mainWindow.on('focus', () => {
-    // The renderer may have been suspended while another window covered it.
-    // Push the authoritative local-clock position right away on return.
-    if (service && rendererReady) sendPlayerState(service.getPlayerState());
+    // Desktop visibility events are not guaranteed while background
+    // throttling is disabled. On return, send position and lyrics together.
+    sendPlaybackSnapshot();
   });
 
   mainWindow.on('close', (event) => {
@@ -795,7 +806,7 @@ function createWindow() {
   mainWindow.on('restore', () => {
     refreshTrayMenu();
     sendWindowState();
-    if (service && rendererReady) sendPlayerState(service.getPlayerState());
+    sendPlaybackSnapshot();
   });
 }
 
@@ -996,11 +1007,8 @@ ipcMain.handle('app:get-state', (event) => {
   if (!mainWindow || event.sender !== mainWindow.webContents) {
     return { player: null, lyrics: null };
   }
-  const player = service ? enrichPlayerState(service.getPlayerState(), true) : null;
-  const lyrics = activeLyrics || (service && service.getLyricsState ? service.getLyricsState() : null);
   return {
-    player,
-    lyrics,
+    ...playbackSnapshot(true),
     settings: settingsPayload(),
     window: windowStatePayload(),
   };
