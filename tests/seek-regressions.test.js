@@ -108,6 +108,24 @@ test('two implausible OCR readings cannot override fresh exact Windows progress'
   assert.equal(stable.positionRevision,rev);
 });
 
+test('OCR with a clearly different total length cannot contradict current SMTC', t => {
+  const f=fixture(t,{...exactStart(),durationMs:200000});
+  const rev=f.state().positionRevision;
+  for(const [captured,position] of [[300,90000],[1100,91000],[1900,92000],[2700,93000]]) {
+    const state=f.samples(captured+150,captured,position,120000);
+    assert.equal(state.positionMs,20000+captured+150);
+    assert.equal(state.positionRevision,rev);
+    assert.equal(state.durationMs,200000);
+  }
+  // A one-second difference is normal because the window rounds its duration.
+  for(const [captured,position] of [[3500,93000],[4300,94000],[5100,95000],[5900,95000]]) {
+    f.samples(captured+90,captured,position,199000);
+  }
+  assert.equal(f.state().positionRevision,rev+1);
+  assert.equal(f.state().durationMs,200000);
+  assert.equal(f.state().clockSource,'ocr');
+});
+
 test('a correctly projected precise position is not nudged into a rounded OCR midpoint', t => {
   const f=fixture(t,{...exactStart(),positionMs:10170});
   const rev=f.state().positionRevision;

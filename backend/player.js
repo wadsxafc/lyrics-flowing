@@ -66,6 +66,7 @@ const UI_POSITION_TOLERANCE_MS = 1000;
 const UI_CONFIRM_TOLERANCE_MS = 1500;
 const UI_SAMPLE_MAX_AGE_MS = 4000;
 const UI_DURATION_TOLERANCE_MS = 1000;
+const UI_DURATION_SMTC_TOLERANCE_MS = 2000;
 const UI_DURATION_SAFETY_MS = 1000;
 // Kugou's window title is an animated marquee, so the title cannot identify the
 // track.  A new SMTC track can briefly coexist with the old window clock; give
@@ -1066,9 +1067,13 @@ class PlayerService extends EventEmitter {
     const now = nowMs();
     const smtcCurrent = this._hasCurrentSmtc(now);
     // Legacy samples carry no capture window, and are not strong enough to
-    // contradict a current system reading. Modern OCR can run in parallel.
+    // contradict a current system reading. Modern OCR can run in parallel,
+    // but a window with a clearly different duration may be another song or
+    // player window. It is not evidence against the current system reading.
     if (smtcCurrent &&
-        (Number(sample.captureStartAt) <= this.smtcEvidenceAt ||
+        (!Number.isFinite(sample.durationMs) || sample.durationMs <= 0 ||
+          Math.abs(sample.durationMs - this.actualDurationMs) > UI_DURATION_SMTC_TOLERANCE_MS ||
+          Number(sample.captureStartAt) <= this.smtcEvidenceAt ||
           !ocrPhase(sample, Number(sample.observedAt), now, this.clock.rate))) return;
     const previousPosition = this.clock.positionAt(now);
     const previousDuration = Math.max(
