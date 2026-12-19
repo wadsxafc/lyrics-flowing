@@ -296,24 +296,10 @@
       }
     }
 
-    // Merge the shortest neighbours while there are too many tokens.
+    // Adjacent spans share a slot, never disappear. The cap comes from the
+    // seven physical positions in edge mode (five for status messages).
     const limit = Math.max(1, Math.min(MAX_TOKENS, Number(maxTokens) || MAX_TOKENS));
-    guard = 0;
-    while (spans.length > limit && guard++ < 20) {
-      let best = 0;
-      let bestScore = Infinity;
-      for (let i = 0; i < spans.length - 1; i++) {
-        const left = chars.slice(spans[i].start, spans[i].end).map((c) => c.c).join('');
-        const right = chars.slice(spans[i + 1].start, spans[i + 1].end).map((c) => c.c).join('');
-        const score = visibleCountOf(left + right) + (spans[i].end - spans[i].start + spans[i + 1].end - spans[i + 1].start) * 0.01;
-        if (score < bestScore) {
-          bestScore = score;
-          best = i;
-        }
-      }
-      spans[best].end = spans[best + 1].end;
-      spans.splice(best + 1, 1);
-    }
+    spans = window.lyricLayoutTools.groupSpans(spans, limit);
 
     const tokens = [];
     for (const span of spans) {
@@ -842,12 +828,7 @@
   }
 
   function activeLineIndexAt(position) {
-    let active = -1;
-    for (let i = 0; i < ui.lines.length; i++) {
-      if (ui.lines[i].start <= position) active = i;
-      else break;
-    }
-    return active;
+    return window.lyricLayoutTools.activeIndex(ui.lines, position);
   }
 
   function lyricPosition() {
@@ -892,7 +873,11 @@
         // cues instead of one linear sweep across the whole token, so the colour
         // arrives on the exact syllable (including pauses inside a token).
         const p = tokenProgressAt(tok, position);
-        tok.textEl.style.setProperty('--p', `${(p * 100).toFixed(2)}%`);
+        const progress = `${(p * 100).toFixed(2)}%`;
+        if (progress !== tok.lastProgress) {
+          tok.textEl.style.setProperty('--p', progress);
+          tok.lastProgress = progress;
+        }
       } else {
         if (tok.active) {
           tok.active = false;
@@ -1387,8 +1372,12 @@
   function frame(now) {
     const dt = clamp(now - ui.lastFramePerf, 0, 500);
     ui.lastFramePerf = now;
-    if (ui.playing) ui.localPos += dt;
-    if (ui.mode === 'ready') syncLyricsToPosition();
+    // A paused seek still updates via handlePlayer; an idle frame has
+    // nothing to advance or highlight.
+    if (ui.playing) {
+      ui.localPos += dt;
+      if (ui.mode === 'ready') syncLyricsToPosition();
+    }
     requestAnimationFrame(frame);
   }
 
