@@ -154,7 +154,7 @@ Copy-Item -LiteralPath $Setup -Destination (Join-Path $Stage 'official.exe')
 $workingScript=Join-Path $Stage 'worker.ps1'
 Copy-Item -LiteralPath $PSCommandPath -Destination $workingScript
 $pwsh=(Get-Process -Id $PID).Path
-@{node=(Get-Command node.exe -CommandType Application).Source;pwsh=$pwsh}|ConvertTo-Json -Compress|Set-Content -LiteralPath (Join-Path $Stage 'runtime.json') -Encoding utf8NoBOM
+@{node=(Get-Command node.exe -CommandType Application | Select-Object -First 1).Source;pwsh=$pwsh}|ConvertTo-Json -Compress|Set-Content -LiteralPath (Join-Path $Stage 'runtime.json') -Encoding utf8NoBOM
 $password=ConvertTo-SecureString ('F!9a'+[guid]::NewGuid().ToString('N')) -AsPlainText -Force
 $null=New-LocalUser -Name $user -Password $password -AccountNeverExpires -UserMayNotChangePassword
 try {
