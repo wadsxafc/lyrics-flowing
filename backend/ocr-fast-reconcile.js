@@ -18,7 +18,7 @@ function bucket(sample, at, playing, rate) {
 
 function sameFrame(a, b) {
   return a && b && a.uiRun===b.uiRun && a.uiEpoch===b.uiEpoch && a.generation===b.generation &&
-    a.captureStartAt===b.captureStartAt && a.captureEndAt===b.captureEndAt && a.observedAt===b.observedAt;
+    a.uiSurface===b.uiSurface && a.captureStartAt===b.captureStartAt && a.captureEndAt===b.captureEndAt && a.observedAt===b.observedAt;
 }
 
 function currentClock(sample, state, maxAge) {

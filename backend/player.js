@@ -723,6 +723,7 @@ class PlayerService extends EventEmitter {
     this.uiFastStat = new Map();
     this.uiFastSeen = 0;
     this.uiSlowSeen = 0;
+    this.uiSurface = 0;
     this.uiHardObservedAt = 0;
     this.uiHardRevision = 0;
     this.uiVerifyFile = path.join(this.cacheDir, `ui-verify-${process.pid}.json`);
@@ -945,6 +946,7 @@ class PlayerService extends EventEmitter {
     this.uiFastStat.clear();
     this.uiFastSeen = 0;
     this.uiSlowSeen = 0;
+    this.uiSurface = 0;
     this.uiGeneration = 0;
     this.uiPendingFast = null;
     this.uiLastFast = null;
@@ -1163,6 +1165,25 @@ class PlayerService extends EventEmitter {
     } finally {this.uiFastInFlight=false;}
   }
 
+  _allowOcrSurface(packet, advance=false) {
+    // Optional for archived test captures. The current bridge publishes a
+    // monotonically increasing number every time its visible target changes.
+    if (packet.uiSurface===undefined) return !this.uiSurface;
+    if (!Number.isSafeInteger(packet.uiSurface) || packet.uiSurface<1 ||
+        packet.uiSurface<this.uiSurface) return false;
+    if (packet.uiSurface>this.uiSurface) {
+      if (!advance) return true; // may be the future half of a pair, not proof
+      if (this.uiSurface) {
+        this.uiPendingFast=null;
+        this.uiLastFast=null;
+        if (this.uiVerifier?.uiSurface!==packet.uiSurface) this.uiVerifier=null;
+        this.uiSync.discardPending();
+      }
+      this.uiSurface=packet.uiSurface;
+    }
+    return true;
+  }
+
   _receiveFastStages(sample,verifier,now=nowMs()) {
     if (!this._allowsOcrNow(now)) return;
     if (this.uiPendingFast && (now>=this.uiPendingFast.until ||
@@ -1171,10 +1192,10 @@ class PlayerService extends EventEmitter {
       this.uiLastFast=null;
     }
     if (this.uiLastFast && now-this.uiLastFast.observedAt>=VERIFY_MAX_AGE_MS) this.uiLastFast=null;
-    if (verifier?.uiRun===this.uiRun && verifier.uiEpoch===this.smct?.uiEpoch &&
+    if (verifier?.uiRun===this.uiRun && verifier.uiEpoch===this.smct?.uiEpoch && this._allowOcrSurface(verifier) &&
         (!this.uiVerifier || this.uiVerifier.generation<=verifier.generation)) this.uiVerifier=verifier;
     if (sample && sample.uiRun===this.uiRun && sample.uiEpoch===this.smct?.uiEpoch &&
-        Number.isSafeInteger(sample.generation) && sample.generation>this.uiFastSeen) {
+        Number.isSafeInteger(sample.generation) && sample.generation>this.uiFastSeen && this._allowOcrSurface(sample,true)) {
       this.uiFastSeen=sample.generation;
       const context=this._uiEvidenceContext(now);
       if (this.bridgeReady && fastTarget(sample,context)!==null) {
@@ -1216,7 +1237,7 @@ class PlayerService extends EventEmitter {
     if (!sample) return;
     if (sample.stage) {
       if (sample.stage!=='normal' || sample.uiRun!==this.uiRun || sample.uiEpoch!==this.smct?.uiEpoch ||
-          !Number.isSafeInteger(sample.generation) || sample.generation<=this.uiSlowSeen) return;
+          !Number.isSafeInteger(sample.generation) || sample.generation<=this.uiSlowSeen || !this._allowOcrSurface(sample,true)) return;
       this.uiSlowSeen=sample.generation;
       if (sample.generation<=this.uiGeneration || sample.captureStartAt<this.uiHardObservedAt) return;
     }

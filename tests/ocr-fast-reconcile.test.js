@@ -174,3 +174,94 @@ test('unreadable verification leaves the local clock at its current anchor, neve
   assert.equal(f.s.clock.positionAt(),65500);
   assert.equal(f.got.length,1);
 });
+
+test('a steady later template sample does not discard an in-flight same-frame audit', t=>{
+  const f=setup(t,'playing');
+  const long=f.fast(65000);
+  f.put(long);
+  f.step(350);
+  f.put(f.fast(65000,{stage:'digits'}));
+  assert.ok(f.s.uiPendingFast);
+  assert.equal(f.got.length,1);
+  f.check(long,80000);
+  assert.equal(f.got.length,2);
+  assert.ok(f.s.clock.positionAt()>80000);
+});
+
+test('fast OCR has its own 25ms timer, one read pending, and no late updates after stop',async t=>{
+  let now=1_000_000;
+  t.mock.method(Date,'now',()=>now);
+  const intervals=[], cancelled=[];
+  t.mock.method(global,'setInterval',(callback,ms)=>{
+    const token={callback,ms}; intervals.push(token);return token;
+  });
+  t.mock.method(global,'clearInterval',(token)=>cancelled.push(token));
+  const cacheDir=fs.mkdtempSync(path.join(os.tmpdir(),'fici-fast25-test-'));
+  const s=new PlayerService({cacheDir});
+  s._loadLyricsAndArt=()=>{};
+  s._spawnBridge=()=>{s.uiRun='test-run'};
+  s.iniReader.read=()=>null;
+  t.after(()=>s.stop());
+  t.after(()=>fs.rmSync(cacheDir,{recursive:true,force:true}));
+  s.start(); s.start();
+  assert.deepEqual(intervals.map(x=>x.ms),[250,25,100]);
+  s._onBridgeState({type:'state',sourceAppId:'KuGou-fixture',title:'Ship',uiEpoch:1,status:'paused'});
+  s.actualDurationMs=180000;
+  now+=800;
+  const mark=now-15;
+  fs.writeFileSync(s.uiFastFile,JSON.stringify({stage:'fast',ok:true,positionMs:61000,durationMs:180000,
+    recognizer:'digits-roi',generation:1,uiRun:s.uiRun,uiEpoch:1,observedAt:mark,
+    captureStartAt:mark-2,captureEndAt:mark+2}));
+  let reads=0, release, inside;
+  const began=new Promise(r=>{inside=r;});
+  const read=fs.promises.readFile;
+  t.mock.method(fs.promises,'readFile',async(file,...args)=>{
+    if(file===s.uiFastFile){
+      reads++;
+      await new Promise(r=>{release=r;inside();});
+    }
+    return read(file,...args);
+  });
+  const [,quick]=intervals;
+  const pending=quick.callback();
+  await began;
+  await quick.callback();
+  assert.equal(reads,1);
+  s.stop();
+  assert.deepEqual(cancelled,intervals);
+  release();await pending;
+  assert.equal(s.clock.positionAt(),0);
+  assert.equal(s.uiFastInFlight,false);
+});
+
+test('an unchanged fast file is only inspected, not read and parsed on every check',async t=>{
+  const f=setup(t);
+  const p=f.fast(61000);
+  fs.writeFileSync(f.s.uiFastFile,JSON.stringify(p));
+  let reads=0;
+  const read=fs.promises.readFile;
+  t.mock.method(fs.promises,'readFile',(file,...args)=>{
+    if(file===f.s.uiFastFile) reads++;
+    return read(file,...args);
+  });
+  for(let i=0;i<10;i++) await f.s._pollFastUi();
+  assert.equal(reads,1);
+  assert.equal(f.got.length,1);
+});
+
+test('minimize/unavailable then restore cannot apply a reply from a previous visible surface',t=>{
+  const f=setup(t);
+  const early=f.fast(65000,{uiSurface:1});
+  f.put(early);
+  assert.ok(f.s.uiPendingFast);
+  f.step(600);
+  const vanished=f.fast(0,{uiSurface:2,ok:false,stage:'normal',error:'no-visible-kugou-window'});
+  fs.writeFileSync(f.s.uiStateFile,JSON.stringify(vanished));
+  f.s._pollUiState();
+  assert.equal(f.s.uiPendingFast,null);
+  f.check(early,89000);
+  assert.equal(f.s.clock.positionAt(),65500);
+  f.step(100);
+  f.put(f.fast(31000,{uiSurface:3}));
+  assert.equal(f.s.clock.positionAt(),31500);
+});

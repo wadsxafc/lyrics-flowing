@@ -90,7 +90,8 @@ test('real UI: genuine OCR protocol can show a provisional line first; same-tick
     // Report the separate stage costs. This test deliberately delays verification
     // in the synthetic recognizer so it can demonstrate a visible provisional
     // frame under the new 25 ms file checks; it is not Windows latency.
-    const runOne=ocr(['--wire','--run',run,'--fast-file',fastPath,'--verify-file',verifyPath,'--delay','.35']);
+    const delay=process.env.FICI_VERIFY_FIXTURE_DELAY ?? '.35';
+    const runOne=ocr(['--wire','--run',run,'--fast-file',fastPath,'--verify-file',verifyPath,'--delay',delay]);
     const [phases]=await Promise.all([runOne,wait(words[1])]);
     assert.equal(phases.packets.length,2);
     assert.equal(phases.packets[1].packet.verifiedClock,true);
@@ -102,7 +103,7 @@ test('real UI: genuine OCR protocol can show a provisional line first; same-tick
     const rendered=measured.frames.find(e=>e.position===61500 && e.provisional);
     assert.ok(event && rendered);
     assert.equal(rendered.display,squish(words[1]));
-    const report={source:'real Linux Electron + actual Tesseract on synthetic pixels; deliberate 350ms verifier delay',
+    const report={source:'real Linux Electron + actual Tesseract on synthetic pixels',artificialDelayMs:Number(delay)*1000,
       templateMs:phases.fastTemplateCoreWithDecodeMs,
       fastFileToLyricsCallbackMs:event.wall-phases.packets[0].wall,
       fastFileToObservedRafMs:rendered.frameAtWall-phases.packets[0].wall,
