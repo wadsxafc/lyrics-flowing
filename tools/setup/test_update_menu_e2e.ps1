@@ -28,7 +28,7 @@ $jsFile=Join-Path $state 'drive.cjs';$broker=Join-Path $state 'normal-shell-open
 // Executed by the *installed* v1.0.15 Electron engine, in Node mode, in disposable Windows CI.
 // Test adapters: GitHub is replayed from the pinned local CI package; modal user choice is simulated.
 const fs=require('node:fs'), f=require('node:fs/promises'), p=require('node:path'), assert=require('node:assert/strict');
-const {EventEmitter}=require('node:events'), {Readable}=require('node:stream'), {spawn}=require('node:child_process');
+const {EventEmitter}=require('node:events'), {Readable}=require('node:stream');
 const cfg=JSON.parse(fs.readFileSync(process.argv[2],'utf8'));
 const stateDir=cfg.stateDir, time=()=>new Date().toISOString(), sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const trace=(stage,extra={})=>fs.appendFileSync(p.join(stateDir,'trace.jsonl'),JSON.stringify({time:time(),stage,...extra})+'\n');
@@ -64,10 +64,17 @@ const electron={
    assert.equal(p.resolve(target).toLowerCase(),p.resolve(process.env.LOCALAPPDATA,'FloatingLyrics-UpdateCache','v'+to+'-'+cfg.sha256,name).toLowerCase());
    const zone=await f.readFile(target+':Zone.Identifier','utf8');assert.match(zone,/^ZoneId=3\r?$/m);assert.ok(zone.includes('HostUrl='+source));
    trace('windows-zone-verified',{zone:3,sha256:cfg.sha256});
-   await f.writeFile(p.join(stateDir,'setup-target.txt'),target,{flag:'wx',encoding:'utf8'});
-   const child=spawn(cfg.pwsh,['-NoLogo','-NoProfile','-File',cfg.broker,'-Config',process.argv[2]],{shell:false,windowsHide:false,detached:true,stdio:'ignore',cwd:stateDir});
-   child.on('error',e=>trace('broker-error',{message:e.message}));child.unref();
-   return wait(()=>{if(fs.existsSync(blocked)){throw Error('Windows Shell declined the fixture: '+fs.readFileSync(blocked,'utf8'));}return fs.existsSync(shellResult)?'accepted':false;},45000,'Windows did not acknowledge launch; OS consent may require an interactive desktop (not bypassed).').then(()=>'');
+   const readyPath=p.join(stateDir,'setup-target.txt'), tmp=readyPath+'.writing';
+   await f.writeFile(tmp,target,{flag:'wx',encoding:'utf8'});
+   await f.rename(tmp,readyPath);
+   trace('target-written');
+   // CI only: the already-running standard-user PowerShell observes the atomically
+   // published path and invokes Windows Shell normally. It never fabricates a receipt.
+   return wait(()=>{
+     if(fs.existsSync(blocked)){throw Error('Windows Shell declined or failed: '+fs.readFileSync(blocked,'utf8'));}
+     if(fs.existsSync(shellResult))return 'accepted';
+     return false;
+   },45000,'The nested broker did not acknowledge normal Windows Shell; no OS confirmation was dismissed.').then(()=>'');
  }}
 };
 (async()=>{
@@ -85,7 +92,18 @@ const electron={
  btn.click();await wait(()=>stats.dialog===1,4000,'first confirmation not shown');await sleep(100);
  assert.equal(stats.shell,0);assert.equal(stats.quit,0);assert.equal(stats.metadata,1);assert.ok(ready());trace('later-keeps-running');
  ready().click();
- await wait(()=>{const err=items().find(x=>x.enabled===false&&x.label&&/未打开|不可|失败|校验/.test(x.label)&&!x.label.includes('已下载'));if(err&&fs.existsSync(blocked))throw Error('OS did not allow launch.');return stats.quit===1;},54000,'accepted handoff did not exit the installed host; no Windows prompt was dismissed');
+ let pending=false;
+ await wait(()=>{
+   const labels=items().map(x=>x.label).filter(Boolean);
+   if(!pending&&labels.some(label=>label.includes('Windows 暂未确认'))){
+     pending=true;
+     assert.equal(stats.quit,0);
+     assert.ok(labels.includes('在文件夹中显示已校验安装包'));
+     trace('timed-out-keeping-app-open',{hasSafeReveal:true});
+   }
+   if(fs.existsSync(blocked))throw Error('OS handoff did not complete; no OS prompt was dismissed.');
+   return stats.quit===1;
+ },54000,'a timely native confirmation did not arrive; the app did not quit and no Windows prompt was dismissed');
  assert.equal(stats.asset,1);assert.equal(stats.metadata,2);assert.equal(stats.shell,1);assert.equal(stats.dialog,2);
  api.dispose();trace('old-host-exiting',{...stats});process.exit(0);
 })().catch(e=>{
@@ -97,31 +115,45 @@ const electron={
 });
 '@ | Set-Content -LiteralPath $jsFile -Encoding utf8NoBOM
 @'
-[CmdletBinding()]param([Parameter(Mandatory)][string]$Config)
+[CmdletBinding()]param([Parameter(Mandatory)][string]$Config,[Parameter(Mandatory)][string]$StateDir)
 $ErrorActionPreference='Stop'
-$c=Get-Content -LiteralPath $Config -Raw | ConvertFrom-Json
 $utf8=[Text.UTF8Encoding]::new($false)
-function Out-Result($name,$obj){$p=Join-Path $c.stateDir $name;$tmp=$p+'.tmp';[IO.File]::WriteAllText($tmp,($obj|ConvertTo-Json -Compress),$utf8);[IO.File]::Move($tmp,$p)}
+function Out-Result($name,$obj){$p=Join-Path $StateDir $name;$tmp=$p+'.tmp';[IO.File]::WriteAllText($tmp,($obj|ConvertTo-Json -Compress),$utf8);[IO.File]::Move($tmp,$p)}
+function Phase($name,$argsForLog=@{}){
+  $row=@{time=[datetime]::UtcNow.ToString('o');phase=$name}
+  foreach($k in $argsForLog.Keys){$row[$k]=$argsForLog[$k]}
+  [IO.File]::AppendAllText((Join-Path $StateDir 'broker-phases.jsonl'),(($row|ConvertTo-Json -Compress)+[Environment]::NewLine),$utf8)
+}
 try {
-  $target=[IO.File]::ReadAllText((Join-Path $c.stateDir 'setup-target.txt'))
+  Phase 'entered' @{session=(Get-Process -Id $PID).SessionId;userInteractive=[Environment]::UserInteractive}
+  $c=Get-Content -LiteralPath $Config -Raw | ConvertFrom-Json
+  if([IO.Path]::GetFullPath($StateDir) -ine [IO.Path]::GetFullPath($c.stateDir)){throw 'State directory mismatch.'}
+  $target=[IO.File]::ReadAllText((Join-Path $StateDir 'setup-target.txt'))
   $expected=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) ("FloatingLyrics-UpdateCache\v" + $c.nextVersion + "-" + $c.sha256 + "\FloatingLyrics-" + $c.nextVersion + "-win64-Setup.exe")
   if ([IO.Path]::GetFullPath($target) -ine [IO.Path]::GetFullPath($expected)) { throw 'Unexpected handoff path.' }
   if ((Get-FileHash -LiteralPath $target).Hash -ine $c.sha256) { throw 'Fresh digest does not match the build manifest.' }
   $zone=Get-Content -LiteralPath $target -Stream Zone.Identifier -Raw
   if ($zone -notmatch '(?m)^ZoneId=3\r?$') { throw 'MOTW is missing; not launching.' }
   $start=[Diagnostics.ProcessStartInfo]::new()
-  $start.FileName=$target; $start.UseShellExecute=$true; $start.Verb='open'; $start.WorkingDirectory=$c.stateDir
+  Phase 'sha256-and-zone-verified' @{zone=3}
+  $start.FileName=$target; $start.UseShellExecute=$true; $start.Verb='open'; $start.ErrorDialog=$true; $start.WorkingDirectory=$StateDir
   # /S is only the NSIS fixture's GUI switch; normal Windows shell, attachment handling,
   # and all OS security/signer prompts remain in force. No elevation or forced UI clicks.
   $start.Arguments='/S'
+  Phase 'before-Windows-Shell'
   $installer=[Diagnostics.Process]::Start($start)
   if ($null -eq $installer) { throw 'Shell has not returned an installer handle.' }
+  Phase 'after-Windows-Shell' @{pid=$installer.Id}
   Out-Result 'shell-accepted.json' @{method='Windows Shell/open';pid=$installer.Id}
   if (-not $installer.WaitForExit(200000)) { throw 'Setup did not finish; any Windows prompt must be answered by a person on an interactive desktop.' }
   Out-Result 'setup-exit.json' @{code=$installer.ExitCode}
-} catch { Out-Result 'shell-denied.json' @{message=$_.Exception.Message}; exit 1 }
+} catch {
+  $inner=$_.Exception.InnerException
+  $code=if($inner -is [ComponentModel.Win32Exception]){$inner.NativeErrorCode}elseif($_.Exception -is [ComponentModel.Win32Exception]){$_.Exception.NativeErrorCode}else{$null}
+  Out-Result 'shell-denied.json' @{message=$_.Exception.Message;hresult=$_.Exception.HResult;win32=$code}
+}
 '@ | Set-Content -LiteralPath $broker -Encoding utf8NoBOM
-@{fromVersion=$FromVersion; nextVersion=$NextVersion; stateDir=$state; asset=$asset; sha256=$hash; engine=$engine; size=(Get-Item -LiteralPath $asset).Length; broker=$broker; pwsh=(Get-Process -Id $PID).Path} | ConvertTo-Json -Compress | Set-Content -LiteralPath $config -Encoding utf8NoBOM
+@{fromVersion=$FromVersion; nextVersion=$NextVersion; stateDir=$state; asset=$asset; sha256=$hash; engine=$engine; size=(Get-Item -LiteralPath $asset).Length; broker=$broker} | ConvertTo-Json -Compress | Set-Content -LiteralPath $config -Encoding utf8NoBOM
 $window=Join-Path $profile 'window-state.json'; $prefs=Get-Content -LiteralPath $window -Raw | ConvertFrom-Json
 Need ($prefs.lyricLayout -eq 'edge' -and $prefs.coverPans.'demo:cover'.x -eq 31.25) 'Expected synthetic sentinels missing.'
 $lrc=@(Get-ChildItem (Join-Path $profile 'local-lyrics') -Filter *.lrc -File);$alignment=@(Get-ChildItem (Join-Path $profile 'lyric-alignment') -Filter *.offset -File);Need ($lrc.Count -gt 0 -and $alignment.Count -gt 0) 'Required synthetic lyrics/offset fixtures absent.'
@@ -132,14 +164,22 @@ try {
  $hostOut=Join-Path $state 'menu-host.stdout'
  $hostErr=Join-Path $state 'menu-host.stderr'
  $hostProc=Start-Process -FilePath $engine -ArgumentList ('"'+$jsFile+'" "'+$config+'"') -WorkingDirectory $state -PassThru -WindowStyle Hidden -RedirectStandardOutput $hostOut -RedirectStandardError $hostErr
- $exited=$hostProc.WaitForExit(175000)
- foreach($known in 'trace.jsonl','menu-host.stderr','menu-host.stdout','shell-denied.json'){
+} finally {[Environment]::SetEnvironmentVariable('ELECTRON_RUN_AS_NODE',$saved,'Process')}
+try {
+ # The marked install path cannot be consumed before the actual tray menu action
+ # passes its verified package. The worker retaining its standard-user Windows
+ # desktop context starts the broker itself, with no automated security approval.
+ $request=Join-Path $state 'setup-target.txt'
+ Until { (Test-Path -LiteralPath $request -PathType Leaf) -or $hostProc.HasExited } 125000 'The installed host never published a normal Windows Shell request.'
+ if (Test-Path -LiteralPath $request -PathType Leaf) { & $broker -Config $config -StateDir $state }
+ Need ($hostProc.WaitForExit(60000)) 'Installed menu harness did not exit; no system consent was bypassed.'
+ Need ($hostProc.ExitCode -eq 0) ("Installed menu harness failed with exit "+$hostProc.ExitCode+"; see its phase and native Shell evidence.")
+} finally {
+ foreach($known in 'trace.jsonl','menu-host.stderr','menu-host.stdout','broker-phases.jsonl','shell-denied.json','shell-accepted.json'){
      $transcript=Join-Path $state $known
      if(Test-Path -LiteralPath $transcript -PathType Leaf){Get-Content -LiteralPath $transcript -Tail 30}
  }
- Need $exited 'Installed menu harness did not exit; no system consent was bypassed.'
- Need ($hostProc.ExitCode -eq 0) ("Installed menu harness failed with exit "+$hostProc.ExitCode+"; see the preceding phase and native outcome.")
-} finally {[Environment]::SetEnvironmentVariable('ELECTRON_RUN_AS_NODE',$saved,'Process')}
+}
 Until { (Test-Path (Join-Path $state 'setup-exit.json')) -or (Test-Path (Join-Path $state 'shell-denied.json')) } 205000 'No installer completion; OS UI was not bypassed.'
 if(Test-Path (Join-Path $state 'shell-denied.json')){throw ('Windows Shell refused or required user action: '+[IO.File]::ReadAllText((Join-Path $state 'shell-denied.json')))}
 Need ((Get-Content (Join-Path $state 'setup-exit.json') -Raw|ConvertFrom-Json).code -eq 0) 'Synthetic-next Setup returned nonzero.'
