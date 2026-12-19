@@ -74,7 +74,10 @@ def macros(tmp: Path, rows, dirs):
     install = []
     for name in sorted(rows):
         parent = str(PurePosixPath(name).parent)
-        install.extend([f'SetOutPath "$INSTDIR\\{windows(parent)}"', f'File "payload/{name}"'])
+        # makensis uses native wildcard/path syntax for File on Windows;
+        # unlike Icon, that compiler opcode does not accept forward slashes.
+        local_source = Path("payload").joinpath(*PurePosixPath(name).parts)
+        install.extend([f'SetOutPath "$INSTDIR\\{windows(parent)}"', f'File "{local_source}"'])
     (tmp / "payload-install.nsh").write_text("\n".join(install) + "\n", encoding="utf-8")
     remove = [f'Delete "$INSTDIR\\{windows(name)}"' for name in sorted(rows)]
     remove += [f'RMDir "$INSTDIR\\{windows(d)}"' for d in reversed(dirs)]
@@ -96,7 +99,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="fici-nsis-src-") as d:
         tmp = Path(d)
         for name in ("launcher.nsi", "installer.nsi"):
-            shutil.copyfile(HERE / name, tmp / name)
+            # 3.10 on Windows otherwise treats BOM-less NSIS input as ACP.
+            (tmp / name).write_text((HERE / name).read_text(encoding="utf-8-sig"), encoding="utf-8-sig")
         rows, dirs = unpack(args.archive, tmp)
         macros(tmp, rows, dirs)
         subprocess.run([tool, "launcher.nsi"], cwd=tmp, check=True)
