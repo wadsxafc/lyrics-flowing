@@ -1,0 +1,43 @@
+name: Publish the verified Floating Lyrics 1.0.15 installer
+
+on:
+  push:
+    tags: [v1.0.15]
+
+permissions: {}
+concurrency:
+  group: floating-lyrics-windows-release-v1.0.15
+  cancel-in-progress: false
+
+jobs:
+  accept-tag:
+    if: github.repository == 'wadsxafc/lyrics-flowing' && github.ref == 'refs/tags/v1.0.15' && github.event.created == true && github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Match the official tag, main, and passed Windows CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/setup/publish_verified_release.py --verify-origin
+
+  publish:
+    needs: accept-tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Publish just the two assets from the tested Windows build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/setup/publish_verified_release.py --publish

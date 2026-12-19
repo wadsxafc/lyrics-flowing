@@ -30,3 +30,10 @@
 
 ### 实现依据
 [GitHub 官方：正式发行接口](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) 与[资产记录](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)；[Electron 的请求与手动跳转](https://www.electronjs.org/docs/latest/api/client-request) 和[普通系统外壳](https://www.electronjs.org/docs/latest/api/shell)；[NSIS 同盘重命名语义](https://nsis.sourceforge.io/Reference/Rename)；[Windows 附件来源策略](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-attachmentmanager)。
+
+## 维护者：发布的是通过 Windows 验收的那一份 EXE
+
+1. 把同步与更新器合在一个提交，推到候选分支。等 GitHub Actions 的两段 Windows 普通用户验收和测试产物都成功，核对它们的 head SHA。
+2. 正式批准后，把 main 快进到同一 SHA，再推唯一的正式 v1.0.15 标签。不要在通过 CI 后 squash、重签另一个代码提交，或用本地预览包替换已验收的包。
+3. 正式标签工作流先以只读权限检查：官方仓库、tag/main 同 SHA、该 SHA 的 GitHub Windows 运行和验收步骤全绿、同一次运行唯一且未过期的合格产物。然后它复核原始产物 ZIP 的 SHA-256 与安装器的来源/大小/摘要，先创建本次全新的草稿。GitHub 返回两件资产的实际摘要符合后才设为正式最新版。
+4. 正式页只上传安装器和 SHA-256 文件。不上传内测 .16 或运行清单；同名草稿或正式发布已经存在时不会覆盖。校验、上传或发布失败则检查运行与现有草稿，保留原正式版。不要为了重试改指标签、降级安全检查或借用用户账号 token。

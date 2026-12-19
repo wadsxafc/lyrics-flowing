@@ -17,7 +17,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Check the app and the updater without network
-        run: node --test
+        run: |
+          node --test
+          if ($LASTEXITCODE -ne 0) { throw 'Node regression failed.' }
+          python -m unittest discover -s tests -p test_publish_verified_release.py
+          if ($LASTEXITCODE -ne 0) { throw 'Release gate regression failed.' }
       - name: Build the checked source and native fixtures
         run: tools/setup/build_validation.ps1
       - name: Upgrade a real 1.0.13 installation without removing user files
