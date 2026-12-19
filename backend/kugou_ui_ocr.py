@@ -201,12 +201,16 @@ def find_kugou_window():
     return max(candidates, key=lambda item: item["score"])
 
 
-def _timed_capture(call, *args):
+def _timed_capture(call, *args, timing=None):
     """Measure the image copy itself, without window search or OCR latency."""
     started_at = time.time_ns() // 1_000_000
     started_ns = time.monotonic_ns()
     copied = call(*args)
-    elapsed_ns = time.monotonic_ns() - started_ns
+    ended_ns = time.monotonic_ns()
+    elapsed_ns = ended_ns - started_ns
+    if timing is not None:
+        timing["captureStartMonoMs"] = started_ns / 1_000_000
+        timing["captureEndMonoMs"] = ended_ns / 1_000_000
     finished_at = started_at + max(0, (elapsed_ns + 999_999) // 1_000_000)
     return copied, started_at, finished_at
 
@@ -215,10 +219,10 @@ def _window_ready(hwnd):
     return bool(USER32.IsWindowVisible(hwnd) and not USER32.IsIconic(hwnd))
 
 
-def _copy_visible(hwnd, call, *args):
+def _copy_visible(hwnd, call, *args, timing=None):
     if not _window_ready(hwnd):
         raise RuntimeError("no-visible-kugou-window")
-    copied = _timed_capture(call, *args)
+    copied = _timed_capture(call, *args, timing=timing)
     if not _window_ready(hwnd):
         raise RuntimeError("no-visible-kugou-window")
     return copied
@@ -260,9 +264,9 @@ def capture_bottom_bmp(hwnd, info=None):
             raise OSError("CreateCompatibleBitmap failed")
         old = GDI32.SelectObject(mem_dc, bitmap)
         selected = True
-        ok, capture_start, capture_end = _copy_visible(hwnd, USER32.PrintWindow, hwnd, mem_dc, 2)
+        ok, capture_start, capture_end = _copy_visible(hwnd, USER32.PrintWindow, hwnd, mem_dc, 2, timing=info)
         if not ok:
-            ok, capture_start, capture_end = _copy_visible(hwnd, USER32.PrintWindow, hwnd, mem_dc, 0)
+            ok, capture_start, capture_end = _copy_visible(hwnd, USER32.PrintWindow, hwnd, mem_dc, 0, timing=info)
         if ok:
             capture_method = "printwindow"
         else:
@@ -271,7 +275,8 @@ def capture_bottom_bmp(hwnd, info=None):
             # while KuGou runs at medium integrity).  The already-rendered
             # window surface is still readable with a GDI BitBlt.
             ok, capture_start, capture_end = _copy_visible(
-                hwnd, GDI32.BitBlt, mem_dc, 0, 0, width, height, window_dc, 0, 0, 0x00CC0020
+                hwnd, GDI32.BitBlt, mem_dc, 0, 0, width, height, window_dc, 0, 0, 0x00CC0020,
+                timing=info,
             )
             if not ok:
                 raise OSError("PrintWindow and BitBlt failed")

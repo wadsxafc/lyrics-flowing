@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import io
 import math
 import threading
@@ -21,6 +21,9 @@ SLOW_TARGET = .8
 HIDDEN_PROBE = .8
 VERIFY_WINDOW = 1.7
 MAX_CAPTURE_SPAN = 600
+MAX_PHASE_COPY = 40.
+MAX_PHASE_GAP = 55.
+MAX_PHASE_BRACKET = 80.
 SOURCE = "kugou-window-ocr"
 
 
@@ -35,6 +38,8 @@ class Frame:
     started: int
     finished: int
     copied_at: float
+    start_mono: float | None = None
+    end_mono: float | None = None
 
     @property
     def seen(self):
@@ -78,6 +83,7 @@ class Pipeline:
         self.clock = ClockRoi()
         self.next_normal = 0.
         self.last_sent = None
+        self.phase_previous = None
 
     def set_surface(self, signature, *, reset=False):
         if signature == self.signature and not reset:
@@ -90,6 +96,7 @@ class Pipeline:
             self.latest_fast = 0
             self.clock.clear()
             self.last_sent = None
+            self.phase_previous = None
             self.next_normal = 0.
             self.mailbox.notify_all()
 
@@ -143,8 +150,29 @@ class Pipeline:
                 if numeric:
                     self.last_sent = numeric
 
+    def phase_edge(self, frame, numeric, seek):
+        previous = self.phase_previous
+        self.phase_previous = None
+        if seek or not numeric or frame.start_mono is None or frame.end_mono is None:
+            return None
+        if not (0 <= frame.end_mono - frame.start_mono <= MAX_PHASE_COPY):
+            return None
+        # Retain only timing metadata for older frames, not their pixels.
+        identity = frame.surface, frame.context, frame.geometry
+        self.phase_previous = (identity, frame.start_mono, frame.end_mono, numeric)
+        if previous is None:
+            return None
+        old_identity, old_start, old_end, numbers = previous
+        if (old_identity != identity or numeric[1] != numbers[1] or numeric[0] - numbers[0] != 1000
+                or not 0 <= frame.start_mono - old_end <= MAX_PHASE_GAP
+                or not 0 <= frame.end_mono - old_start <= MAX_PHASE_BRACKET):
+            return None
+        return dict(previousPositionMs=numbers[0], previousStartMonoMs=old_start,
+                    previousEndMonoMs=old_end, startMonoMs=frame.start_mono, endMonoMs=frame.end_mono)
+
     def read_digits(self, frame):
         if not self.clock.box or self.clock.needs_full(frame.seen, hard=True):
+            self.phase_previous = None
             return False
         try:
             crop = self.clock.tracked_crop(_decode(frame.bmp), frame.geometry, frame.seen)
@@ -152,9 +180,12 @@ class Pipeline:
             self.clock.clear()
             return False
         if not crop:
+            # Theme or digit-box motion can invalidate a crop with no HWND or
+            # size change. Retire the in-flight verification of the old area.
+            self.set_surface(self.signature, reset=True)
             return False
         _, ink = crop
-        token = self.clock.try_digits(ink, frame.seen, remember=False)
+        token = self.clock.try_digits(ink, frame.seen, remember=False, strict=True)
         seek = not token
         if token:
             numeric = position_and_total(token)
@@ -167,16 +198,20 @@ class Pipeline:
                 allowance = math.ceil((frame.seen - previous[2] + 175)/1000) * 1000
                 seek = numeric[0] < previous[1][0] or numeric[0] - previous[1][0] > allowance
                 if not seek:
+                    self.phase_previous = None
                     return False  # continuous digits never supersede a pending check
                 token = self.clock.try_digits(ink, frame.seen, remember=False, strict=True, unclassified=True)
         else:
             token = self.clock.try_digits(ink, frame.seen, remember=False, seek_only=True)
         numeric = position_and_total(token) if token else None
+        edge = self.phase_edge(frame, numeric, seek)
         if not numeric or numeric == self.last_sent:
             return False
         kind = "fast" if seek else "digits"
         packet = self.packet(frame, kind, dict(ok=True, positionMs=numeric[0], durationMs=numeric[1],
                                                recognizer="digits-roi"))
+        if edge:
+            packet["phaseEdge"] = edge
         # Fast packets never wait behind the slow lane's file-sharing retries.
         if not self.api._write_json_atomic(self.fast, packet, attempts=1, guard=lambda: self.eligible(frame)):
             return False
@@ -239,8 +274,13 @@ class Pipeline:
             return .20
         self.generation += 1
         frame = Frame(self.generation, ctx, self.surface, dimensions + (method, ctx[1]), raw,
-                      method, start, end, time.monotonic())
+                      method, start, end, time.monotonic(),
+                      info.get("captureStartMonoMs"), info.get("captureEndMonoMs"))
         if not self.read_digits(frame):
+            if frame.surface != self.surface:
+                # Same new BMP, not a re-stamped read of an older frame.
+                frame = replace(frame, surface=self.surface)
+                self.method = method
             self.offer_normal(frame, began)
         spent = time.monotonic() - began
         # A 25 ms target applies when copying/processing fits the budget; never
@@ -290,7 +330,7 @@ class Pipeline:
             payload["verifiedClock"] = bool(parsed and getattr(result, "verifiedClock", False))
         with self.mailbox:
             if frame.surface == self.surface and frame.number >= self.latest_fast:
-                self.completed = (frame, copy.deepcopy(next_clock), numeric)
+                self.completed = (replace(frame, bmp=b""), copy.deepcopy(next_clock), numeric)
                 self.wake.set()
         target, stage = (self.verify, "verify") if job.token else (self.state, "normal")
         self.api._write_json_atomic(target, self.packet(frame, stage, payload), guard=lambda: self.eligible(
@@ -312,6 +352,7 @@ class Pipeline:
                 job, self.pending = self.pending, None
             began = time.monotonic()
             scope = await self.process_job(job, scope)
+            del job
             # Serial native work is isolated from the next snapshot. Avoid
             # pegging a core on a stream of expensive full-frame fallbacks.
             self.stop.wait(max(.012, .5 * (time.monotonic() - began)))

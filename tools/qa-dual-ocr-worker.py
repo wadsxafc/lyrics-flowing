@@ -37,7 +37,7 @@ import kugou_fast_pipeline as fp
 
 PIXELS = {}
 BOX = (637, 55, 877, 109)
-POSITION_CASES = (6, 49, 66, 99, 119, 132, 57, 68, 32, 29, 48, 57, 28, 13)
+POSITION_CASES = (6, 49, 66, 99, 119, 132, 57, 68, 32, 29, 48, 57, 28, 13, 30)
 
 
 def token(seconds):
@@ -121,8 +121,9 @@ class Fixture:
         time.sleep(self.capture_delay)
         if not self.ready(hwnd):
             raise RuntimeError("no-visible-kugou-window")
-        bounds.update(captureStartAt=begin, captureEndAt=begin+round((time.monotonic()-began)*1000),
-                      captureMethod="synthetic")
+        ended = time.monotonic()
+        bounds.update(captureStartAt=begin, captureEndAt=begin+round((ended-began)*1000),
+                      captureMethod="synthetic",captureStartMonoMs=began*1000,captureEndMonoMs=ended*1000)
         return frame(bit)[1]
 
     async def slow(self, pixels, geometry, seen, *, force_generic):
@@ -240,6 +241,17 @@ def run_test(path):
         assert newer[2]["uiSurface"]>old[2]["uiSurface"]
         assert not f.latest("verify.json",generation=old[2]["generation"])
         out["epoch"]={"same_hwnd_new_track_shields_late_reply":True}
+        await_(lambda: bool(f.pipeline.phase_previous),reason="strict template sees the current second")
+        f.source=30
+        edge_record=await_(lambda: f.latest("fast.json",stage="digits",positionMs=30000,uiEpoch=3),
+                           reason="one-second advancement must use continuous digits stage")
+        info=edge_record[2]["phaseEdge"]
+        assert info["previousPositionMs"]==29000
+        assert info["previousStartMonoMs"] <= info["previousEndMonoMs"] <= info["startMonoMs"] <= info["endMonoMs"]
+        assert info["endMonoMs"]-info["previousStartMonoMs"] <= 80
+        assert not any("phaseEdge" in x[2] for x in f.published if x[2]["stage"] in ("fast","verify"))
+        out["phase_edge"]={"natural_plus_one":True,"real_recapture_bracket_ms":
+                           round(info["endMonoMs"]-info["previousStartMonoMs"],2)}
         assert all(x[2]["stage"]=="normal" for x in f.published if x[1]=="slow.json")
         assert all(x[2]["stage"]=="verify" for x in f.published if x[1]=="verify.json")
         assert all(x[2]["stage"] in ("fast","digits") for x in f.published if x[1]=="fast.json")
