@@ -4,7 +4,7 @@ Unicode true
 !include "x64.nsh"
 
 !define PRODUCT "浮词"
-!define VERSION "1.0.14"
+!define VERSION "1.0.15"
 !ifndef APP_COMMIT
   !error "Pass the exact app source commit as APP_COMMIT"
 !endif
@@ -13,16 +13,16 @@ Unicode true
 !define ARP "Software\Microsoft\Windows\CurrentVersion\Uninstall\FiciFloatingLyrics"
 !define STARTGROUP "$SMPROGRAMS\浮词（安装版）"
 Name "${PRODUCT} ${VERSION}"
-OutFile "FloatingLyrics-1.0.14-win64-Setup.exe"
+OutFile "FloatingLyrics-1.0.15-win64-Setup.exe"
 InstallDir "${APPROOT}"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 SetCompressorDictSize 32
-VIProductVersion "1.0.14.0"
+VIProductVersion "1.0.15.0"
 VIAddVersionKey /LANG=2052 "ProductName" "浮词"
 VIAddVersionKey /LANG=2052 "FileDescription" "浮词 Windows 安装程序"
-VIAddVersionKey /LANG=2052 "FileVersion" "1.0.14"
-VIAddVersionKey /LANG=2052 "ProductVersion" "1.0.14"
+VIAddVersionKey /LANG=2052 "FileVersion" "1.0.15"
+VIAddVersionKey /LANG=2052 "ProductVersion" "1.0.15"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "浮词项目贡献者；MIT"
 !define MUI_ICON "payload/engine/resources/app/assets/icon.ico"
 !define MUI_UNICON "payload/engine/resources/app/assets/icon.ico"
@@ -51,77 +51,7 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "浮词项目贡献者；MIT"
   ${EndIf}
 !macroend
 
-Function .onInit
-  SetShellVarContext current
-  StrCpy $INSTDIR "${APPROOT}"
-  ${IfNot} ${RunningX64}
-    MessageBox MB_OK|MB_ICONSTOP "本安装程序需要 Windows x64。" /SD IDOK
-    SetErrorLevel 1633
-    Abort
-  ${EndIf}
-  StrCmp "$LOCALAPPDATA" "" unsafe
-  !insertmacro RequirePlainDirectory "$LOCALAPPDATA\Programs" unsafe
-  !insertmacro RequirePlainDirectory "${STARTGROUP}" unsafe
-  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r0'
-  ${If} $0 != -1
-    MessageBox MB_OK|MB_ICONEXCLAMATION "安装目录已经存在，未覆盖任何文件。若之前安装过浮词，请先退出并从系统的已安装应用卸载；个人数据会保留。" /SD IDOK
-    SetErrorLevel 1638
-    Abort
-  ${EndIf}
-  IfFileExists "${STARTGROUP}\浮词.lnk" unsafe
-  IfFileExists "${STARTGROUP}\浮词演示.lnk" unsafe
-  ReadRegStr $2 HKCU "${ARP}" "InstallLocation"
-  StrCmp $2 "" +2
-    Goto unsafe
-  Return
-  unsafe:
-    MessageBox MB_OK|MB_ICONSTOP "安装目录无法安全使用。没有修改任何现有文件。" /SD IDOK
-    SetErrorLevel 3
-    Abort
-FunctionEnd
-
-Function StartFloatingLyrics
-  SetOutPath "$INSTDIR"
-  Exec '"$INSTDIR\FloatingLyrics.exe"'
-FunctionEnd
-
-Section "浮词" MainSection
-  SetShellVarContext current
-  # Never overwrite anything in a user-supplied directory or an old setup.
-  SetOverwrite off
-  ClearErrors
-  SetOutPath "$INSTDIR"
-  File "FloatingLyrics.exe"
-  File "build-info.json"
-  !include "payload-install.nsh"
-  IfErrors failed
-  # Write a local marker only after the full engine was copied.
-  ClearErrors
-  WriteUninstaller "$INSTDIR\Uninstall.exe"
-  WriteINIStr "$INSTDIR\.fici-install.ini" "Package" "Commit" "${REV}"
-  IfErrors failed
-  CreateDirectory "${STARTGROUP}"
-  CreateShortcut "${STARTGROUP}\浮词.lnk" "$INSTDIR\FloatingLyrics.exe" "" "$INSTDIR\engine\resources\app\assets\icon.ico"
-  CreateShortcut "${STARTGROUP}\浮词演示.lnk" "$INSTDIR\FloatingLyrics.exe" "--demo" "$INSTDIR\engine\resources\app\assets\icon.ico"
-  WriteRegStr HKCU "${ARP}" "DisplayName" "${PRODUCT}"
-  WriteRegStr HKCU "${ARP}" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "${ARP}" "Publisher" "浮词项目"
-  WriteRegStr HKCU "${ARP}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "${ARP}" "DisplayIcon" "$INSTDIR\FloatingLyrics.exe"
-  WriteRegStr HKCU "${ARP}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
-  WriteRegStr HKCU "${ARP}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
-  WriteRegStr HKCU "${ARP}" "URLInfoAbout" "https://github.com/wadsxafc/lyrics-flowing"
-  WriteRegDWORD HKCU "${ARP}" "NoModify" 1
-  WriteRegDWORD HKCU "${ARP}" "NoRepair" 1
-  IfErrors failed
-  SetErrorLevel 0
-  Goto done
-  failed:
-    MessageBox MB_OK|MB_ICONSTOP "浮词未完整安装。请检查磁盘空间和文件权限；安装器没有覆盖已存在的安装。" /SD IDOK
-    SetErrorLevel 1603
-    Abort
-  done:
-SectionEnd
+!include "upgrade.nsh"
 
 Function un.onInit
   SetShellVarContext current

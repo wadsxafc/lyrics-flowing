@@ -1,4 +1,4 @@
-"""Build per-user Windows Setup from the checked v1.0.14 source ZIP."""
+"""Build per-user Windows Setup from the checked v1.0.15 source ZIP."""
 from __future__ import annotations
 
 import argparse
@@ -13,7 +13,7 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 HERE = Path(__file__).resolve().parent
-VERSION = "1.0.14"
+VERSION = "1.0.15"
 ELECTRON_VERSION = "37.10.3"
 ELECTRON_SHA = "af69b8a4326432a8bf655eb23f808dcff02bcb2555cac9667e72e943f53542e4"
 SETUP = f"FloatingLyrics-{VERSION}-win64-Setup.exe"
@@ -99,12 +99,12 @@ def main():
     if not re.fullmatch(r"[0-9a-f]{40}", args.expected_commit):
         raise SystemExit("expected full lowercase Git revision")
     if not re.fullmatch(r"[0-9a-f]{64}", args.expected_sha256) or sha(args.archive) != args.expected_sha256:
-        raise SystemExit("unexpected v1.0.14 app ZIP bytes")
+        raise SystemExit("unexpected v1.0.15 app ZIP bytes")
     args.out.mkdir(parents=True, exist_ok=True)
     tool = shutil.which(args.makensis) or str(Path(args.makensis).resolve())
     with tempfile.TemporaryDirectory(prefix="fici-nsis-src-") as d:
         tmp = Path(d)
-        for name in ("launcher.nsi", "installer.nsi"):
+        for name in ("launcher.nsi", "installer.nsi", "upgrade.nsh"):
             # 3.10 on Windows otherwise treats BOM-less NSIS input as ACP.
             (tmp / name).write_text((HERE / name).read_text(encoding="utf-8-sig"), encoding="utf-8-sig")
         rows, dirs = unpack(args.archive, tmp, args.expected_commit)

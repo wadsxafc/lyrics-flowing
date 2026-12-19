@@ -1,0 +1,84 @@
+'use strict';
+const path=require('node:path');
+const fs=require('node:fs');
+const {Readable}=require('node:stream');
+const {ORIGIN,RELEASES,Updater,managedInstall,INTERVAL}=require('./verified-update');
+
+// Use Chromium's ordinary system proxy and certificate validation, without using the
+// browsing session/cookies. We create each request ourselves so the OS transport cannot
+// automatically follow even one unvalidated redirect.
+function chromeGet(net, session) {
+  return (url,init)=>new Promise((resolve,reject)=>{
+    if(init.signal.aborted){reject(init.signal.reason);return;}
+    const req=net.request({method:'GET',url,session,redirect:'manual',credentials:'omit',useSessionCookies:false});
+    let settled=false;
+    function stop(){req.abort();if(!settled){settled=true;reject(init.signal.reason||new Error('cancelled'));}}
+    init.signal.addEventListener('abort',stop,{once:true});
+    const clean=()=>init.signal.removeEventListener('abort',stop);
+    for(const [k,v] of Object.entries(init.headers)) req.setHeader(k,v);
+    req.on('login',(auth,reply)=>reply()); // never send credentials, even to a proxy
+    req.once('error',e=>{clean();if(!settled){settled=true;reject(e);}});
+    req.once('abort',()=>{clean();if(!settled){settled=true;reject(new Error('cancelled'));}});
+    req.once('redirect',(status,_method,next)=>{
+      if(settled)return;settled=true;clean();
+      // No followRedirect(). Body is deliberately absent.
+      resolve({status,url,headers:new Headers({'location':next}),body:null});req.abort();
+    });
+    req.once('response',res=>{
+      if(settled)return;settled=true;
+      res.once('end',clean);res.once('close',clean);
+      const h=new Headers();for(const [k,values] of Object.entries(res.headers))for(const value of [].concat(values??[]))h.append(k,value);
+      resolve({status:res.statusCode,url,headers:h,body:Readable.toWeb(res)});
+    });
+    req.end();
+  });
+}
+
+function readIdentity(engine) {
+  try {
+    const dir=path.resolve(path.dirname(engine),'..');const info=JSON.parse(fs.readFileSync(path.join(dir,'build-info.json'),'utf8'));
+    const ini=fs.readFileSync(path.join(dir,'.fici-install.ini'),'utf8').replace(/\0/g,'');
+    return {commit:info.commit,expected:info.source===ORIGIN&&info.source_ref===info.commit&&info.arch==='win32-x64',marker:/^Commit=([a-f0-9]{40})\s*$/mi.exec(ini)?.[1]};
+  } catch{return {};}
+}
+function attachUpdater({electron,refresh,notify,quit,prefs,save,disabledForRun=false}) {
+  const {app,shell,clipboard,dialog,net,session}=electron;
+  const current=app.getVersion(),exe=app.getPath('exe'),local=process.env.LOCALAPPDATA;
+  const id=readIdentity(exe);
+  const installed=!disabledForRun&&managedInstall(process.platform,process.arch,app.isPackaged,exe,local,id.commit,id.expected,id.marker);
+  const updater=new Updater({current,installed,get:installed?chromeGet(net,session.fromPartition('floating-lyrics-official-updates',{cache:false})):undefined,
+    cache:local?path.join(local,'FloatingLyrics-UpdateCache'):null,open:p=>shell.openPath(p),quit,enabled:prefs.enabled,lastChecked:prefs.lastChecked,save});
+  const timers=[];let notice='',asking=false;
+  updater.on('state',s=>{refresh();if(s.phase==='ready'&&s.latest!==notice){notice=s.latest;notify(s.latest);}});
+  if(installed){
+    timers.push(setTimeout(()=>updater.startup(),20000));timers.push(setInterval(()=>updater.tick(),INTERVAL));
+    for(const t of timers)t.unref?.();
+  }
+  async function restart() {
+    if(asking||updater.installing||!updater.ready) return; asking=true;
+    try {
+      const {version,size}=updater.ready.release;
+      const r=await dialog.showMessageBox({type:'info',title:'浮词更新',message:'安装浮词 '+version+'？',
+        detail:'官方 GitHub 安装包已核对大小（'+(size/1024/1024).toFixed(1)+' MiB）和 SHA-256。当前发布流程没有 Windows 发行者签名；Windows 会按本机安全策略处理。安装器打开后浮词会退出，个人歌词和设置会保留。',
+        buttons:['安装并重启','稍后'],defaultId:1,cancelId:1,noLink:true});
+      if(r.response===0)await updater.install();
+    } finally {asking=false;}
+  }
+  return {
+    dispose(){for(const t of timers)clearTimeout(t);updater.stop();},
+    item(){
+      const s=updater.state;const labels={idle:'尚未检查',checking:'正在检查…',current:'已是最新正式版',downloading:'正在下载 '+s.percent+'%',ready:'已下载并校验',error:s.error,launching:'正在打开 Windows 安装器…'};
+      const updates=[];
+      if(installed) {
+        updates.push({label:labels[s.phase]||'尚未检查',enabled:false});
+        if(s.phase==='ready')updates.push({label:'安装 '+s.latest+' 并重启…',click:()=>void restart()});
+        updates.push({label:'检查并下载更新',enabled:!updater.job&&!updater.installing&&s.phase!=='ready',click:()=>void updater.check()});
+        updates.push({label:'自动检查并下载',type:'checkbox',checked:updater.enabled,click:i=>updater.setEnabled(i.checked)});
+      }else updates.push({label:'非正式安装目录 · 不会自动安装',enabled:false});
+      updates.push({label:'复制官方下载页',click:()=>clipboard.writeText(RELEASES)});
+      return {label:s.phase==='ready'?'更新已就绪 · '+s.latest:'版本与更新',submenu:[{label:'当前 '+current+(installed?' · 安装版':''),enabled:false},
+        ...(s.latest?[{label:'官方最新 '+s.latest,enabled:false}]:[]),...updates]};
+    }
+  };
+}
+module.exports={chromeGet,readIdentity,attachUpdater};

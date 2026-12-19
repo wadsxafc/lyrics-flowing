@@ -59,6 +59,7 @@ let localLyrics = null;
 let lyricActions = null;
 let songAlignment = null;
 let isQuitting = false;
+let releaseUpdater = null;
 let rendererReady = false;
 let lastSentCoverVersion = null;
 let lastTooltip = '';
@@ -75,6 +76,7 @@ let windowState = {
   maximized: false,
   alwaysOnTop: false,
   closeHintShown: false,
+  autoUpdate: true, lastUpdateCheck: 0,
   backdrop: 'soft',
   lyricLayout: 'center',
   coverPans: {},
@@ -290,6 +292,8 @@ function loadWindowState() {
       windowState.maximized = !!parsed.maximized;
       windowState.alwaysOnTop = !!parsed.alwaysOnTop;
       windowState.closeHintShown = !!parsed.closeHintShown;
+      windowState.autoUpdate = parsed.autoUpdate !== false;
+      windowState.lastUpdateCheck = Number.isSafeInteger(parsed.lastUpdateCheck) ? parsed.lastUpdateCheck : 0;
       windowState.backdrop = BACKDROP_PRESETS.has(parsed.backdrop) ? parsed.backdrop : 'soft';
       windowState.lyricLayout = LYRIC_LAYOUT_PRESETS.has(parsed.lyricLayout)
         ? parsed.lyricLayout
@@ -993,6 +997,7 @@ function buildTrayMenu() {
       ],
     }] : []),
     { type:'separator' },
+    ...(releaseUpdater ? [releaseUpdater.item()] : []),
     { label: '退出浮词', click: () => quitApp() },
   ]);
 }
@@ -1075,6 +1080,7 @@ ipcMain.on('cover-pan:set', (event, payload) => {
 // App lifecycle
 // ---------------------------------------------------------------------------
 app.on('before-quit', () => {
+  releaseUpdater?.dispose();
   isQuitting = true;
   if (saveTimer) clearTimeout(saveTimer);
   if (screenshotTimer) clearTimeout(screenshotTimer);
@@ -1110,6 +1116,15 @@ app.whenReady().then(() => {
   }
   createService();
   createWindow();
+  try {
+    releaseUpdater=require('./backend/update-menu').attachUpdater({
+      electron:require('electron'),refresh:refreshTrayMenu,quit:quitApp,
+      disabledForRun:screenshotMode || demoMode,
+      prefs:{enabled:windowState.autoUpdate,lastChecked:windowState.lastUpdateCheck},
+      save:(enabled,lastChecked)=>{windowState.autoUpdate=enabled; windowState.lastUpdateCheck=lastChecked; saveWindowState();},
+      notify:version=>{try {tray?.displayBalloon({title:'浮词 '+version+' 已就绪',content:'托盘右键 → 更新已就绪。安装前浮词会继续播放。',noSound:true});} catch {}},
+    });
+  } catch(err) { log('update service unavailable',err.message); }
   createTray();
 
   if (mainWindow && mainWindow.webContents && debugMode) {

@@ -7,11 +7,11 @@ Icon "payload/engine/resources/app/assets/icon.ico"
 RequestExecutionLevel user
 SilentInstall silent
 AutoCloseWindow true
-VIProductVersion "1.0.14.0"
+VIProductVersion "1.0.15.0"
 VIAddVersionKey /LANG=2052 "ProductName" "浮词"
 VIAddVersionKey /LANG=2052 "FileDescription" "浮词启动器"
-VIAddVersionKey /LANG=2052 "FileVersion" "1.0.14"
-VIAddVersionKey /LANG=2052 "ProductVersion" "1.0.14"
+VIAddVersionKey /LANG=2052 "FileVersion" "1.0.15"
+VIAddVersionKey /LANG=2052 "ProductVersion" "1.0.15"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "浮词项目贡献者；MIT"
 
 Section
@@ -35,7 +35,7 @@ Section
     Goto finished
   ${EndIf}
 
-  # Check the same isolated profile as the v1.0.14 portable download.
+  # Check the same isolated profile as the v1.0.15 portable download.
   StrCmp "$LOCALAPPDATA" "" profileFailed
   StrCpy $2 "$LOCALAPPDATA\FloatingLyrics-Branch-20261219"
   ClearErrors

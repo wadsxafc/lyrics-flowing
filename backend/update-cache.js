@@ -1,0 +1,45 @@
+'use strict';
+const fs=require('node:fs/promises');
+const path=require('node:path');
+const V='(0|[1-9]\\d{0,4})\\.(0|[1-9]\\d{0,4})\\.(0|[1-9]\\d{0,4})';
+const segment=new RegExp('^v('+V+')-([a-f0-9]{64})$');
+const receipt='.floating-lyrics-cache-v1.json';
+function manifest(rel){return JSON.stringify({owner:'wadsxafc/lyrics-flowing/update-cache-v1',version:rel.version,size:rel.size,sha256:rel.hash})+'\n';}
+async function regular(p){const st=await fs.lstat(p);if(!st.isFile()||st.isSymbolicLink()||st.nlink!==1)throw Error('更新缓存含有非普通文件。');return st;}
+async function boundedReceipt(dir){
+  const filename=path.join(dir,receipt);if ((await regular(filename)).size>2048)throw Error('更新缓存标记异常。');
+  return fs.readFile(filename,'utf8');
+}
+async function ownedDir(base,rel,plainDir) {
+  const dir=path.join(base,'v'+rel.version+'-'+rel.hash);
+  let ours=false;try {await fs.mkdir(dir,{mode:0o700});ours=true;}catch(e){if(e.code!=='EEXIST')throw e;}
+  await plainDir(dir);
+  if(ours)await fs.writeFile(path.join(dir,receipt),manifest(rel),{flag:'wx',mode:0o600});
+  if(await boundedReceipt(dir)!==manifest(rel))throw Error('不能确认该缓存属于浮词。');
+  return dir;
+}
+async function listOwned(base,plainDir){
+  try{await plainDir(base);}catch{return [];}
+  const found=[];
+  for(const leaf of (await fs.readdir(base)).slice(0,64)){
+    const m=segment.exec(leaf);if(!m)continue;const dir=path.join(base,leaf);
+    try{
+      await plainDir(dir);const raw=await boundedReceipt(dir),j=JSON.parse(raw);
+      const data={version:m[1],hash:m[5],size:j.size};if(!Number.isSafeInteger(j.size)||j.size<128||j.size>300*1024*1024||manifest(data)!==raw)continue;
+      const name='FloatingLyrics-'+data.version+'-win64-Setup.exe';
+      found.push({dir,release:{...data,update:true,name,url:'https://github.com/wadsxafc/lyrics-flowing/releases/download/v'+data.version+'/'+name}});
+    }catch{/* Unknown and redirected folders are not ours. */}
+  }
+  return found;
+}
+async function discard(base,entry,plainDir){
+  const {dir,release}=entry; await plainDir(base); await plainDir(dir);
+  if(await boundedReceipt(dir)!==manifest(release))return;
+  for(const name of await fs.readdir(dir)) {
+    if(name!==release.name&&!/^partial-[a-f0-9-]{36}\.tmp$/.test(name))continue;
+    const p=path.join(dir,name);try{await regular(p);await fs.unlink(p);}catch{/* never follow links */}
+  }
+  const rest=await fs.readdir(dir);
+  if(rest.length===1&&rest[0]===receipt){await fs.unlink(path.join(dir,receipt));await fs.rmdir(dir).catch(()=>{});}
+}
+module.exports={ownedDir,listOwned,discard};
