@@ -50,10 +50,87 @@ function Get-FixtureEngine([string] $ExactPath) {
         Where-Object { $_.ExecutablePath -eq $ExactPath }
 }
 
+function Invoke-WithoutInheritedProfile([string] $Exe, [string[]] $TestArguments,
+    [string] $WorkingDirectory, [string] $User, [SecureString] $Password) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+using System.ComponentModel;
+
+public static class NativeSetupSmokeProcess
+{
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+    private struct StartupInfo {
+        public int Size;
+        public string Reserved, Desktop, Title;
+        public uint X, Y, XSize, YSize, XChars, YChars, Fill, Flags;
+        public ushort ShowWindow, ReservedSize;
+        public IntPtr ReservedBytes, StdIn, StdOut, StdErr;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessInfo {
+        public IntPtr Process, Thread;
+        public uint ProcessId, ThreadId;
+    }
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreateProcessWithLogonW(string user, string domain, IntPtr password,
+        uint logonFlags, string application, StringBuilder command, uint creationFlags,
+        IntPtr environment, string directory, ref StartupInfo startup, out ProcessInfo info);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetExitCodeProcess(IntPtr handle, out uint exitCode);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    public static uint Run(string executable, string command, string workdir, string user, IntPtr password) {
+        var startup = new StartupInfo();
+        startup.Size = Marshal.SizeOf<StartupInfo>();
+        // LOGON_WITH_PROFILE and a NULL environment construct a properly
+        // scoped environment for the disposable user, not runneradmin's.
+        if (!CreateProcessWithLogonW(user, Environment.MachineName, password, 1, executable,
+            new StringBuilder(command), 0x08000000, IntPtr.Zero, workdir, ref startup, out var info))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            uint wait = WaitForSingleObject(info.Process, 540000);
+            if (wait == 258) throw new TimeoutException("The native setup worker timed out.");
+            if (wait != 0 || !GetExitCodeProcess(info.Process, out var code))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            return code;
+        }
+        finally {
+            CloseHandle(info.Thread);
+            CloseHandle(info.Process);
+        }
+    }
+}
+'@
+    $command = '"' + $Exe + '" ' + ($TestArguments -join ' ')
+    $ptr = [Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($Password)
+    try {
+        return [NativeSetupSmokeProcess]::Run($Exe, $command, $WorkingDirectory, $User, $ptr)
+    }
+    finally {
+        [Runtime.InteropServices.Marshal]::ZeroFreeGlobalAllocUnicode($ptr)
+    }
+}
+
 function Run-StandardUserChecks {
     Require (-not (Is-Administrator)) 'Native validation must run as a standard user.'
     $local = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
     $start = [Environment]::GetFolderPath([Environment+SpecialFolder]::Programs)
+    $homeRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+    Require (-not [string]::IsNullOrWhiteSpace($homeRoot)) 'The standard-user profile could not be loaded.'
+    $homePrefix = [IO.Path]::GetFullPath($homeRoot).TrimEnd('\') + '\'
+    Require ($local.StartsWith($homePrefix, [StringComparison]::OrdinalIgnoreCase) -and
+        $start.StartsWith($homePrefix, [StringComparison]::OrdinalIgnoreCase)) 'The isolated Known Folders do not belong to this login profile.'
+    if ($StandardUserWorker) {
+        Require ((Split-Path -Path $homeRoot -Leaf) -match '^ficiqa[0-9a-f]{8}(?:[.-].*)?$') 'The loaded profile is not the disposable Windows account.'
+    }
     $root = Join-Path $local 'Programs\FloatingLyrics'
     $appProfile = Join-Path $local 'FloatingLyrics-Branch-20261219'
     $arp = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FiciFloatingLyrics'
@@ -166,7 +243,6 @@ Copy-Item -LiteralPath $PSCommandPath -Destination (Join-Path $stage 'test_windo
 $password = ConvertTo-SecureString ('F!9a' + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
 $null = New-LocalUser -Name $user -Password $password -AccountNeverExpires -UserMayNotChangePassword
 $account = "$env:COMPUTERNAME\$user"
-$credential = [PSCredential]::new($account, $password)
 try {
     & icacls.exe $stage /grant "${account}:(OI)(CI)RX" | Out-Null
     Require ($LASTEXITCODE -eq 0) 'Could not grant the isolated account read access to the fixture.'
@@ -174,12 +250,11 @@ try {
     Require ($LASTEXITCODE -eq 0) 'Could not grant the isolated account write access to results.'
     $workerFile = Join-Path $stage 'test_windows.ps1'
     $workerArguments = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', ('"' + $workerFile + '"'), '-Dist', ('"' + $stage + '"'), '-StandardUserWorker', '-ResultDirectory', ('"' + $result + '"'))
-    $worker = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList $workerArguments -Credential $credential -LoadUserProfile -PassThru -WindowStyle Hidden -WorkingDirectory $stage
-    Require ($worker.WaitForExit(540000)) 'Standard-user worker timed out on the disposable runner.'
+    $workerExit = Invoke-WithoutInheritedProfile (Get-Process -Id $PID).Path $workerArguments $stage $user $password
     $testResult = Join-Path $result 'native-setup-result.txt'
     Require (Test-Path -LiteralPath $testResult) 'The standard-user worker did not write a result.'
     Get-Content -LiteralPath $testResult
-    Require ($worker.ExitCode -eq 0) 'Standard-user native validation failed.'
+    Require ($workerExit -eq 0) 'Standard-user native validation failed.'
 }
 finally {
     Remove-LocalUser -Name $user -ErrorAction SilentlyContinue
