@@ -1,0 +1,7 @@
+/* Keep the time controls outside the renderer’s measured lyric stage. */
+.lyrics-layer{bottom:calc(80px + env(safe-area-inset-bottom))}
+.demo-controls{position:fixed;z-index:99;left:50%;bottom:max(9px,env(safe-area-inset-bottom));transform:translateX(-50%);width:min(calc(100% - 24px),440px);display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 12px;align-items:center;background:rgba(24,23,25,.95);color:#eee9e1;border:1px solid #5b5652;border-radius:15px;padding:6px 12px 5px;box-sizing:border-box;font:13px/1.25 system-ui,sans-serif;-webkit-app-region:no-drag}
+.demo-heading{display:flex;align-items:center;gap:6px;white-space:nowrap}.demo-heading b{font-size:14px}.demo-heading span{font-size:11px;color:#c9c0af}
+.demo-buttons{display:flex;align-items:center;gap:2px}.demo-controls button{font:inherit;color:inherit;background:transparent;border:0;border-radius:8px;height:34px;min-width:34px;padding:2px 6px;cursor:pointer}.demo-controls button:focus-visible,.demo-controls input:focus-visible{outline:2px solid #f1ce88}.demo-controls button:hover,.demo-controls button:active{background:#48433d}
+.demo-progress{grid-column:1/-1;display:flex;align-items:center;gap:8px;color:#bfb8a9;font:10px/1.2 system-ui,sans-serif;font-variant-numeric:tabular-nums}.demo-progress input{width:0;flex:1;accent-color:#ebcb91;cursor:pointer}.demo-progress span{min-width:47px;text-align:right}.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+@media(max-width:375px){.demo-controls{gap:2px 3px}.demo-heading{display:grid;gap:1px}}

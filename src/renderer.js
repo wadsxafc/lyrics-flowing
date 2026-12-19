@@ -427,8 +427,8 @@
    */
   function layoutEdgeTokens(tokens, options) {
     if (!tokens.length) return [];
-    const W = Math.max(1, window.innerWidth);
-    const H = Math.max(1, window.innerHeight);
+    const W = Math.max(1, lyricsLayer.clientWidth || window.innerWidth);
+    const H = Math.max(1, lyricsLayer.clientHeight || window.innerHeight);
     const rng = options.rng;
     const base = clamp(Math.min(W * 0.075, H * 0.155), 26, 78) * (options.baseScale || 1);
     const topPad = Math.max(46, H * 0.095);
@@ -526,8 +526,8 @@
 
   function computeLayout(tokens, options) {
     if (!tokens.length) return [];
-    const W = Math.max(1, window.innerWidth);
-    const H = Math.max(1, window.innerHeight);
+    const W = Math.max(1, lyricsLayer.clientWidth || window.innerWidth);
+    const H = Math.max(1, lyricsLayer.clientHeight || window.innerHeight);
     const isMessage = !!options.message;
     const isEdge = !isMessage && options.lyricLayout === 'edge';
     const rng = mulberry32(
@@ -665,6 +665,7 @@
   // ---------------------------------------------------------------------------
   function retireTokens() {
     const list = ui.tokens;
+    if (ui.caption) { ui.caption.remove(); ui.caption = null; }
     ui.tokens = [];
     for (const tok of list) {
       if (!tok.el || !tok.el.isConnected) continue;
@@ -742,6 +743,29 @@
     setWaiting(ui.lineMode === 'waiting');
   }
 
+  function needsReadableCaption(tokens) {
+    // Normal lines keep the intended floating composition. For a dense line,
+    // use a wrapping caption rather than overlapping neighbouring words or
+    // shrinking it below a useful reading size. Use the final (clamped) font.
+    if (tokens.reduce((sum, t) => sum + t.visibleCount, 0) < 52) return false;
+    const width = lyricsLayer.clientWidth || window.innerWidth;
+    const height = lyricsLayer.clientHeight || window.innerHeight;
+    const boxes = [];
+    for (const t of tokens) {
+      if (t.fontPx < 14) return true;
+      const w = measureToken(t.text, t.fontPx, t.weight), h = t.fontPx * 1.16;
+      const angle = Math.abs(t.rot) * Math.PI / 180;
+      const dx = (w * Math.cos(angle) + h * Math.sin(angle)) / 2;
+      const dy = (h * Math.cos(angle) + w * Math.sin(angle)) / 2;
+      const b = {l:t.x-dx,r:t.x+dx,t:t.y-dy,b:t.y+dy};
+      if (b.l < 3 || b.r > width-3 || b.t < 3 || b.b > height-3) return true;
+      if (boxes.some(a => Math.min(b.r,a.r)-Math.max(b.l,a.l)>4 &&
+        Math.min(b.b,a.b)-Math.max(b.t,a.t)>Math.min(8,h*0.33))) return true;
+      boxes.push(b);
+    }
+    return false;
+  }
+
   function renderLine(lineIndex, line, lineMode, options = {}) {
     const instant = !!options.instant;
     retireTokens();
@@ -769,10 +793,17 @@
       message: false,
       lyricLayout: ui.lyricLayout,
     });
+    let container = lyricsLayer;
+    if (needsReadableCaption(laidOut)) {
+      ui.caption = document.createElement('div');
+      ui.caption.className = 'compact-lyric';
+      lyricsLayer.appendChild(ui.caption);
+      container = ui.caption;
+    }
     for (const token of laidOut) {
       const built = makeTokenElement(token, 0, instant);
       ui.tokens.push(built);
-      lyricsLayer.appendChild(built.el);
+      container.appendChild(built.el);
     }
     updateKaraoke(lyricPosition(), true);
   }
@@ -812,8 +843,8 @@
       sub.className = 'message-sub';
       if (instant) sub.classList.add('is-instant');
       sub.textContent = secondary;
-      const W = window.innerWidth;
-      const H = window.innerHeight;
+      const W = lyricsLayer.clientWidth || window.innerWidth;
+      const H = lyricsLayer.clientHeight || window.innerHeight;
       sub.style.setProperty('--sub-y', `${(H * 0.77).toFixed(1)}px`);
       sub.style.setProperty('--sub-fs', `${clamp(Math.min(W * 0.023, H * 0.034), 14, 24).toFixed(1)}px`);
       lyricsLayer.appendChild(sub);
@@ -868,6 +899,11 @@
         if (!tok.active) {
           tok.active = true;
           tok.el.classList.add('is-active');
+          if (ui.caption) {
+            const box = ui.caption, top = tok.el.offsetTop, bottom = top + tok.el.offsetHeight;
+            if (top < box.scrollTop || bottom > box.scrollTop + box.clientHeight)
+              box.scrollTop = Math.max(0, top - box.clientHeight * 0.25);
+          }
         }
         // KRC carries a separate timestamp for every word/character. Use those
         // cues instead of one linear sweep across the whole token, so the colour

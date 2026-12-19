@@ -251,6 +251,25 @@ body.is-idle .lyrics-layer {
   opacity: 1;
 }
 
+/* A readable fallback only for a line that cannot fit as scattered words. */
+.compact-lyric {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  box-sizing: border-box; width: min(89%, 64rem); max-height: 75%; overflow: auto;
+  padding: .2em .1em; scrollbar-width: none; text-align: center;
+  font-size: clamp(17px, 3.4vw, 26px); line-height: 1.55; font-weight: 620;
+}
+body[data-lyric-layout="edge"] .compact-lyric {
+  top: auto; bottom: 8%; transform: translateX(-50%);
+}
+.compact-lyric .token {
+  position: static; display: inline-block; vertical-align: baseline; max-width: 100%;
+  margin: 0 .18em; opacity: 1; transform: none; animation: none;
+  font: inherit; white-space: normal;
+}
+.compact-lyric .token-float, .compact-lyric .token-text,
+.compact-lyric .token.is-active .token-text { transform: none; animation-name: none; max-width: 100%; }
+.compact-lyric .txt { white-space: normal; overflow-wrap: anywhere; }
+
 /* Status / idle typography. Still the same lyric layer and the same token system. */
 .message-sub {
   position: absolute;

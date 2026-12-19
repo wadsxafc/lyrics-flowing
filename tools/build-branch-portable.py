@@ -1,0 +1,56 @@
+"""Cross-build a private Windows x64 test ZIP from the pinned stock Electron runtime.
+
+Example: python tools/build-branch-portable.py electron-v37.10.3-win32-x64.zip FloatingLyrics-win64.zip
+The input digest is published in the npm 'electron' package's checksums.json.
+No installer, network access, signing key, registry update or device is needed.
+"""
+import argparse, hashlib, json, subprocess, zipfile
+from pathlib import Path
+ROOT=Path(__file__).resolve().parents[1]
+RUNTIME='37.10.3'
+DIGEST='af69b8a4326432a8bf655eb23f808dcff02bcb2555cac9667e72e943f53542e4'
+PREFIX='FloatingLyrics/'
+def main():
+    ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('runtime_zip',type=Path); ap.add_argument('output_zip',type=Path);args=ap.parse_args()
+    lock=json.loads((ROOT/'package-lock.json').read_text(encoding='utf-8'))['packages']['node_modules/electron']['version']
+    if lock!=RUNTIME:raise ValueError('Update the pinned Electron version and official checksum together.')
+    with args.runtime_zip.open('rb') as f:
+        if hashlib.file_digest(f,'sha256').hexdigest()!=DIGEST:raise ValueError('Runtime checksum mismatch.')
+    sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
+    tracked=subprocess.check_output(['git','ls-files','-z','src','assets','backend','runtime'],cwd=ROOT).decode().split('\0')
+    app_files=['main.js','preload.js','package.json','LICENSE','README.md']+[
+        s for s in tracked if s and not s.startswith(('assets/refs/','backend/test_')) and s!='runtime/python-embed.zip']
+    # ZIP members are laid out exactly as a stock Electron app, without running
+    # any post-install scripts or invoking a separate unsigned legacy launcher.
+    with zipfile.ZipFile(args.runtime_zip) as stock,zipfile.ZipFile(args.output_zip,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=6) as out:
+        for item in stock.infolist():
+            name=item.filename
+            if item.is_dir() or name=='resources/default_app.asar': continue
+            if name.startswith('locales/') and name not in ('locales/en-US.pak','locales/zh-CN.pak','locales/zh-TW.pak'):continue
+            out.writestr(PREFIX+'engine/'+('FloatingLyrics.exe' if name=='electron.exe' else name),stock.read(item))
+        for name in app_files:out.write(ROOT/name,PREFIX+'engine/resources/app/'+name)
+        for demo,name in [(True,'Open-Demo.cmd'),(False,'Open-Player.cmd')]:
+            flags=' --demo' if demo else ''
+            cmd='@echo off\r\nsetlocal\r\nset "ELECTRON_RUN_AS_NODE="\r\nstart "" "%~dp0engine\\FloatingLyrics.exe"'+flags+' "--profile=%LOCALAPPDATA%\\FloatingLyrics-Branch-20261219"\r\n'
+            out.writestr(PREFIX+name,cmd.encode('ascii'))
+        out.write(ROOT/'assets/demo/long-line.lrc',PREFIX+'sample.lrc')
+        guide='''浮词 · 独立开发分支 / Windows 10–11 x64
+完整解压后运行 Open-Demo.cmd，无需安装，不开酷狗也能看。
+在歌词窗内右键 → 本曲歌词 → 使用本地 LRC… → 选本目录的 sample.lrc。
+再点 本曲歌词 → 恢复自动匹配，可回到原来的演示歌词。导入不改动原文件。
+结束演示时，从托盘或右键菜单选“退出浮词”；接着打开酷狗 Windows 桌面版并播放，用 Open-Player.cmd 体验真实歌曲。
+两个入口共用一个独立的体验配置目录：%LOCALAPPDATA%\\FloatingLyrics-Branch-20261219。不会写入原版浮词的用户配置。
+本包以原版渲染器与官方 Electron 运行时构建，未作为正式发布签名；不含歌曲音频。原项目及许可证见 engine/resources/app。
+'''
+        out.writestr(PREFIX+'Read-me.txt',guide.replace('\n','\r\n').encode('utf-8-sig'))
+        out.writestr(PREFIX+'build-info.json',json.dumps({'source':'https://github.com/wadsxafc/lyrics-flowing','commit':sha,
+            'electron':RUNTIME,'electron_archive_sha256':DIGEST,'arch':'win32-x64','kind':'unpublished branch build'},indent=2))
+    with zipfile.ZipFile(args.output_zip) as out:
+        assert out.testzip() is None
+        assert out.read(PREFIX+'engine/FloatingLyrics.exe').startswith(b'MZ')
+        assert out.read(PREFIX+'engine/resources/app/runtime/python/python.exe').startswith(b'MZ')
+        assert out.read(PREFIX+'engine/resources/app/main.js')==(ROOT/'main.js').read_bytes()
+        assert all(not p.startswith(('/', '../')) for p in out.namelist())
+        print(f'{len(out.namelist())} verified ZIP entries, revision {sha[:12]}, {args.output_zip.stat().st_size:,} bytes')
+if __name__=='__main__':main()
