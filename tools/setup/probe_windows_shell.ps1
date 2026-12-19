@@ -7,17 +7,37 @@ function Sha([string]$p){(Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.T
 $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
 $admin=([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if($Worker){
+    Need ([IO.Path]::GetFullPath($Stage).StartsWith(($env:PUBLIC.TrimEnd('\')+'\fici-shell-probe-'),[StringComparison]::OrdinalIgnoreCase)) 'Unknown disposable stage.'
+    $dst=Join-Path $Stage 'result'
+    $bootstrap=Join-Path $dst 'bootstrap.txt'
+    function Boot([string]$line){[IO.File]::AppendAllText($bootstrap,($line+[Environment]::NewLine),[Text.UTF8Encoding]::new($false))}
+    try {
+    Boot ('entered disposable worker; userInteractive='+[Environment]::UserInteractive+'; session='+(Get-Process -Id $PID).SessionId)
     Need ((-not $admin) -and $identity.Name.Split('\')[-1] -match '^ficishell[0-9a-f]{8}$') 'Only the disposable standard account can run this worker.'
     $profileHome=[Environment]::GetFolderPath('UserProfile')
     $local=[Environment]::GetFolderPath('LocalApplicationData')
     Need ((Split-Path $profileHome -Leaf) -match '^ficishell[0-9a-f]{8}(?:[.-].*)?$' -and $local.StartsWith(($profileHome.TrimEnd('\')+'\'),[StringComparison]::OrdinalIgnoreCase)) 'Not the disposable Known Folder.'
-    $dst=Join-Path $Stage 'result'
+    Boot 'disposable Known Folder verified'
     $native=Get-Content -LiteralPath (Join-Path $Stage 'runtime.json') -Raw | ConvertFrom-Json
     $source=Join-Path $Stage 'official.exe'
     Need ((Sha $source) -ceq $oldHash) 'Published package hash does not match.'
-    $cmd=Join-Path ([Environment]::SystemDirectory) 'cmd.exe'
-    $sig=Get-AuthenticodeSignature -FilePath $cmd
-    Need ($sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match 'Microsoft') 'The control is not an authenticated Microsoft binary.'
+    Boot 'official v1.0.14 reference verified in worker'
+    $cmd=$null
+    $cmdArgs=$null
+    foreach($c in @(
+        @{p=(Join-Path ([Environment]::SystemDirectory) 'cmd.exe'); a='/d /c exit 0'},
+        @{p=(Join-Path ([Environment]::SystemDirectory) 'where.exe'); a='/?'},
+        @{p=$native.pwsh; a='-NoLogo -NoProfile -NonInteractive -Command exit 0'}
+    )){
+        if(-not (Test-Path -LiteralPath $c.p -PathType Leaf)){continue}
+        try {
+            $sig=Get-AuthenticodeSignature -LiteralPath $c.p
+            Boot ('approved signed-control candidate '+(Split-Path $c.p -Leaf)+': '+$sig.Status)
+            if($sig.Status -eq 'Valid' -and $sig.SignerCertificate -and $sig.SignerCertificate.Subject -match 'Microsoft'){
+                $cmd=$c.p;$cmdArgs=$c.a;break
+            }
+        } catch {Boot ('signed-control query failed: '+$_.Exception.GetType().Name)}
+    }
     $arp='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FiciFloatingLyrics'
     Need (-not (Test-Path -LiteralPath $arp)) 'The standard test account is not fresh.'
     $broker=Join-Path $dst 'broker.ps1'
@@ -43,7 +63,10 @@ try {
     $start.WorkingDirectory=$CaseDir
     # /S only disables the NSIS test wizard. Do not disable Windows attachment,
     # reputation, signer or consent checks and do not respond to any OS prompt.
-    $start.Arguments=if($case.kind -ceq 'signed-control'){'/d /c exit 0'}else{'/S'}
+    $start.Arguments=if($case.kind -ceq 'signed-control'){
+        if($case.args -cnotin @('/d /c exit 0','/?','-NoLogo -NoProfile -NonInteractive -Command exit 0')){throw 'Unapproved diagnostic argument.'}
+        $case.args
+    }else{'/S'}
     Phase 'before-Windows-shell'
     $p=[Diagnostics.Process]::Start($start)
     if($null -eq $p){throw 'Windows Shell returned no process handle.'}
@@ -84,20 +107,28 @@ try{
 }catch(e){note('node-error',{code:e.code||null});done(1);}
 '@ | Set-Content -LiteralPath (Join-Path $dst 'spawn.cjs') -Encoding utf8NoBOM
     foreach($kind in @('signed-control','official-v1.0.14')){
+        if($kind -ceq 'signed-control' -and -not $cmd){Boot 'No signed control could be confirmed; official package probe still runs.';continue}
+        Boot ('starting case '+$kind)
         $case=Join-Path $dst $kind; [void][IO.Directory]::CreateDirectory($case)
         if($kind -ceq 'signed-control'){$original=$cmd; $hostUrl='https://www.microsoft.com/windows/';$name='signed-control.exe'}
         else{$original=$source;$hostUrl='https://github.com/wadsxafc/lyrics-flowing/releases/download/v1.0.14/FloatingLyrics-1.0.14-win64-Setup.exe';$name='official.exe'}
         $target=Join-Path $case $name
         [IO.File]::Copy($original,$target)
         [IO.File]::WriteAllLines(($target+':Zone.Identifier'),@('[ZoneTransfer]','ZoneId=3',('HostUrl='+$hostUrl)),[Text.UTF8Encoding]::new($false))
-        @{kind=$kind;sha=(Sha $original)}|ConvertTo-Json -Compress|Set-Content -LiteralPath (Join-Path $case 'config.json') -Encoding utf8NoBOM
+        @{kind=$kind;sha=(Sha $original);args=$cmdArgs}|ConvertTo-Json -Compress|Set-Content -LiteralPath (Join-Path $case 'config.json') -Encoding utf8NoBOM
+        Boot ('calling Node for '+$kind)
         $ErrorActionPreference='Continue'
         & $native.node (Join-Path $dst 'spawn.cjs') $case $native.pwsh $broker
         $code=$LASTEXITCODE
         $ErrorActionPreference='Stop'
         [IO.File]::WriteAllText((Join-Path $case 'node-exit.txt'),[string]$code)
+        Boot ('returned from Node for '+$kind+': '+$code)
     }
     exit 0
+    } catch {
+        Boot ('worker exception: '+$_.Exception.GetType().Name+' at script line '+$_.InvocationInfo.ScriptLineNumber+': '+$_.Exception.Message)
+        exit 1
+    }
 }
 Need ($admin -and $env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted' -and $env:GITHUB_REPOSITORY -ceq 'wadsxafc/lyrics-flowing' -and $env:GITHUB_REF -ceq 'refs/heads/candidate/windows-shell-probe') 'Run only on the authorized diagnostic branch and a hosted Windows runner.'
 Need ((Sha $Setup) -ceq $oldHash -and (Get-Item -LiteralPath $Setup).Length -eq 101679664) 'The public Setup reference failed verification.'
@@ -123,6 +154,10 @@ try {
     Need ($LASTEXITCODE -eq 0) 'Could not grant evidence access.'
     $argsForWorker=@('-NoLogo','-NoProfile','-NonInteractive','-File',('"'+$workingScript+'"'),'-Worker','-Stage',('"'+$Stage+'"'))
     $workerExit=Invoke-WithoutInheritedProfile $pwsh $argsForWorker $Stage $user $password
+    'Windows Shell probe: standard-account bootstrap'
+    $bootstrap=Join-Path $results 'bootstrap.txt'
+    if(Test-Path -LiteralPath $bootstrap){Get-Content -LiteralPath $bootstrap -Tail 30}else{'Absent: bootstrap.txt'}
+    'Windows Shell probe: worker exit '+$workerExit
     foreach($kind in @('signed-control','official-v1.0.14')){
         "Windows Shell probe: $kind"
         $case=Join-Path $results $kind
