@@ -1,0 +1,47 @@
+name: Floating Lyrics Setup validation
+on:
+  push:
+    branches: [dot/lyrics-setup-ci-v1.0.13]
+    paths:
+      - 'tools/setup/**'
+      - '.github/workflows/floating-lyrics-setup-validation.yml'
+permissions:
+  contents: read
+jobs:
+  verify-windows-setup:
+    name: Build and verify Windows setup as a standard user
+    runs-on: windows-2022
+    timeout-minutes: 22
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out the temporary validation branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Obtain the known public application payload and build setup
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $dist = Join-Path $env:RUNNER_TEMP 'fici-setup-out'
+          $zip = Join-Path $env:RUNNER_TEMP 'fici-release-c1d692c.zip'
+          Invoke-WebRequest -Uri 'https://github.com/wadsxafc/lyrics-flowing/releases/download/v1.0.13/FloatingLyrics-1.0.13-c1d692c-win64.zip' -OutFile $zip
+          $nsis = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
+          if (-not $nsis) { $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe' }
+          if (-not (Test-Path -LiteralPath $nsis)) { throw 'The standard runner does not provide NSIS.' }
+          & $nsis /VERSION
+          python tools/setup/build_setup.py $zip $dist --makensis $nsis
+          if ($LASTEXITCODE -ne 0) { throw 'Setup build failed.' }
+      - name: Install, open the real Electron demo and uninstall natively
+        run: tools/setup/test_windows.ps1 -Dist (Join-Path $env:RUNNER_TEMP 'fici-setup-out')
+      - name: Keep the successfully verified setup for one day
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: verified-floating-lyrics-win64-setup
+          path: |
+            ${{ runner.temp }}/fici-setup-out/FloatingLyrics-1.0.13-win64-Setup.exe
+            ${{ runner.temp }}/fici-setup-out/setup-sha256.txt
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
