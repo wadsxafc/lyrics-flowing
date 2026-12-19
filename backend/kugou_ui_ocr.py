@@ -211,6 +211,19 @@ def _timed_capture(call, *args):
     return copied, started_at, finished_at
 
 
+def _window_ready(hwnd):
+    return bool(USER32.IsWindowVisible(hwnd) and not USER32.IsIconic(hwnd))
+
+
+def _copy_visible(hwnd, call, *args):
+    if not _window_ready(hwnd):
+        raise RuntimeError("no-visible-kugou-window")
+    copied = _timed_capture(call, *args)
+    if not _window_ready(hwnd):
+        raise RuntimeError("no-visible-kugou-window")
+    return copied
+
+
 def capture_bottom_bmp(hwnd, info=None):
     """Capture KuGou's bottom player bar as a 24-bit BMP byte string.
 
@@ -228,8 +241,8 @@ def capture_bottom_bmp(hwnd, info=None):
     height = rect.bottom - rect.top
     if width <= 0 or height <= 0 or width > 8000 or height > 5000:
         raise OSError("invalid window size")
-    if USER32.IsIconic(hwnd):
-        raise RuntimeError("window is minimized")
+    if not _window_ready(hwnd):
+        raise RuntimeError("no-visible-kugou-window")
 
     window_dc = USER32.GetWindowDC(hwnd)
     if not window_dc:
@@ -247,9 +260,9 @@ def capture_bottom_bmp(hwnd, info=None):
             raise OSError("CreateCompatibleBitmap failed")
         old = GDI32.SelectObject(mem_dc, bitmap)
         selected = True
-        ok, capture_start, capture_end = _timed_capture(USER32.PrintWindow, hwnd, mem_dc, 2)
+        ok, capture_start, capture_end = _copy_visible(hwnd, USER32.PrintWindow, hwnd, mem_dc, 2)
         if not ok:
-            ok, capture_start, capture_end = _timed_capture(USER32.PrintWindow, hwnd, mem_dc, 0)
+            ok, capture_start, capture_end = _copy_visible(hwnd, USER32.PrintWindow, hwnd, mem_dc, 0)
         if ok:
             capture_method = "printwindow"
         else:
@@ -257,8 +270,8 @@ def capture_bottom_bmp(hwnd, info=None):
             # example when this app is started from a low-integrity sandbox
             # while KuGou runs at medium integrity).  The already-rendered
             # window surface is still readable with a GDI BitBlt.
-            ok, capture_start, capture_end = _timed_capture(
-                GDI32.BitBlt, mem_dc, 0, 0, width, height, window_dc, 0, 0, 0x00CC0020
+            ok, capture_start, capture_end = _copy_visible(
+                hwnd, GDI32.BitBlt, mem_dc, 0, 0, width, height, window_dc, 0, 0, 0x00CC0020
             )
             if not ok:
                 raise OSError("PrintWindow and BitBlt failed")
@@ -466,7 +479,7 @@ async def _recheck_fast_frame(frame, locator, geometry, observed_at, token):
     return SimpleNamespace(text="", recognizer="windows-roi", verifiedClock=False)
 
 
-async def _read_ocr_bmp(bmp_bytes, geometry=None, observed_at=0, on_fast=None):
+async def _read_ocr_bmp(bmp_bytes, geometry=None, observed_at=0, on_fast=None, *, force_generic=False):
     '''PrintWindow still captures the complete window; ROI only reduces OCR work.'''
     last_result = None
     last_error = None
@@ -492,7 +505,7 @@ async def _read_ocr_bmp(bmp_bytes, geometry=None, observed_at=0, on_fast=None):
         if crop_ink:
             _, ink = crop_ink
             recheck = locator.needs_full(observed_at)
-            token = locator.try_digits(ink, observed_at, remember=not recheck)
+            token = None if force_generic else locator.try_digits(ink, observed_at, remember=not recheck)
             if token and not recheck:
                 return SimpleNamespace(text=token, recognizer="digits-roi")
             if on_fast and not token and not locator.needs_full(observed_at, hard=True):
@@ -506,7 +519,7 @@ async def _read_ocr_bmp(bmp_bytes, geometry=None, observed_at=0, on_fast=None):
                     except asyncio.TimeoutError:
                         locator.clear()
                         return SimpleNamespace(text="", recognizer="windows-roi", verifiedClock=False)
-            if not token and not locator.needs_full(observed_at, hard=True):
+            if not token and not locator.needs_full(observed_at, hard=not force_generic):
                 # A likely seek, unfamiliar number or local audit: use WinRT
                 # on the known small region first. An apparently misplaced
                 # clock or a changed duration forces whole-band localization.
@@ -629,7 +642,7 @@ async def read_kugou_ui_sample(on_fast=None, media_track=None):
     return {"ok":False, "error":error, "observedAt":started_at, "source":"kugou-window-ocr"}
 
 
-def _write_json_atomic(path, payload):
+def _write_json_atomic(path, payload, *, attempts=6, guard=None):
     target = os.path.abspath(path)
     temp = f"{target}.{os.getpid()}.{threading.get_ident()}.tmp"
     data = json.dumps(payload, ensure_ascii=False)
@@ -637,12 +650,17 @@ def _write_json_atomic(path, payload):
         with open(temp, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(data)
             handle.flush()
-        for _ in range(6):
+        for attempt in range(attempts):
+            if guard is not None and not guard():
+                return False
             try:
                 os.replace(temp, target)
                 return True
             except PermissionError:
-                time.sleep(0.02)
+                if attempt + 1 < attempts:
+                    time.sleep(0.02)
+        if guard is not None:
+            return False  # do not fall back to a partial direct write on the new lanes
         with open(target, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(data)
         return True
@@ -694,21 +712,31 @@ async def _ocr_cycle(state_file, verify_file, bridge_run, generation, get_contex
         writer(target, sample)
 
 
-async def _ui_reader_loop(state_file, interval, verify_file="", bridge_run="", get_context=None):
+async def _ui_reader_loop(state_file, interval, verify_file="", bridge_run="", get_context=None, *, stop=None):
     generation = 0
-    while True:
+    while stop is None or not stop.is_set():
         generation += 1
         cycle_start = time.monotonic()
         await _ocr_cycle(state_file, verify_file, bridge_run, generation, get_context)
         elapsed = time.monotonic() - cycle_start
-        await asyncio.sleep(max(0.2, interval - elapsed))
+        if stop is None:
+            await asyncio.sleep(max(0.2, interval - elapsed))
+        else:
+            stop.wait(max(0.2, interval - elapsed))
 
 
-def start_ui_reader_thread(state_file, interval=0.8, verify_file="", bridge_run="", get_context=None):
+def start_ui_reader_thread(state_file, interval=0.8, verify_file="", bridge_run="", get_context=None,
+                           *, fast_file="", stop_event=None):
     # The bridge keeps running if Windows OCR is not available.
     def target():
         try:
-            asyncio.run(_ui_reader_loop(state_file, interval, verify_file, bridge_run, get_context))
+            if fast_file and verify_file and bridge_run and get_context:
+                from kugou_fast_pipeline import run
+
+                run(sys.modules[__name__], state_file, fast_file, verify_file, bridge_run,
+                    interval, get_context, stop_event or threading.Event())
+            else:
+                asyncio.run(_ui_reader_loop(state_file, interval, verify_file, bridge_run, get_context, stop=stop_event))
         except Exception:
             return
 

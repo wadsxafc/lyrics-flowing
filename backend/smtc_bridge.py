@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -310,20 +311,24 @@ class MediaBridge:
 async def main_async(args) -> int:
     bridge = MediaBridge()
     state_file = args.state_file
-    for candidate in (state_file, args.ui_state_file, args.ui_verify_file):
+    fast_file = getattr(args, "ui_fast_file", "")
+    for candidate in (state_file, args.ui_state_file, args.ui_verify_file, fast_file):
         if candidate:
             parent = os.path.dirname(os.path.abspath(candidate))
             try:
                 os.makedirs(parent, exist_ok=True)
             except Exception:
                 pass
+    ocr_stop = None
     if args.ui_state_file and not args.once:
         try:
             from kugou_ui_ocr import start_ui_reader_thread
 
+            ocr_stop = threading.Event()
             start_ui_reader_thread(args.ui_state_file, interval=args.ui_interval,
                                    verify_file=args.ui_verify_file, bridge_run=args.ui_run,
-                                   get_context=lambda: bridge.ui_context)
+                                   get_context=lambda: bridge.ui_context,
+                                   fast_file=fast_file, stop_event=ocr_stop)
         except Exception as exc:
             sys.stderr.write(
                 "[ui-ocr] unavailable: %s\n" % (str(exc) or exc.__class__.__name__)
@@ -343,6 +348,9 @@ async def main_async(args) -> int:
             {"type": "error", "error": str(exc) or exc.__class__.__name__}, state_file
         )
         return 2
+    finally:
+        if ocr_stop is not None:
+            ocr_stop.set()
 
 
 def main() -> int:
@@ -357,6 +365,8 @@ def main() -> int:
         help="also read KuGou's visible bottom time clock with PrintWindow+OCR and write it here",
     )
     parser.add_argument("--ui-verify-file", default="")
+    parser.add_argument("--ui-fast-file", default="",
+                        help="enable bounded 25 ms visible clock reads in a separate state file")
     parser.add_argument("--ui-run", default="")
     parser.add_argument("--ui-interval", type=float, default=0.8)
     args = parser.parse_args()
