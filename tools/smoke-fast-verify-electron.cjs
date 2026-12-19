@@ -81,7 +81,7 @@ test('real UI: genuine OCR protocol can show a provisional line first; same-tick
     }
     const parts=config.trim().split('\n');
     function arg(name){const i=parts.indexOf(name);assert.ok(i>=0);return parts[i+1]}
-    const fastPath=arg('--ui-state-file'),verifyPath=arg('--ui-verify-file'),run=arg('--ui-run');
+    const fastPath=arg('--ui-fast-file'),verifyPath=arg('--ui-verify-file'),run=arg('--ui-run');
     assert.equal(arg('--ui-interval'),'0.8','this candidate never changes cadence');
     write(arg('--state-file'),{...track,type:'state',sourceAppId:'KuGou-fixture',status:'paused',uiEpoch:11,
       bridgeSequence:1,positionMs:1500,durationMs:180000,timelineUpdatedAt:Date.now()-7200});
@@ -89,7 +89,7 @@ test('real UI: genuine OCR protocol can show a provisional line first; same-tick
 
     // Report the separate stage costs. This test deliberately delays verification
     // in the synthetic recognizer so it can demonstrate a visible provisional
-    // frame under the existing 250ms file poll; it is not Windows latency.
+    // frame under the new 25 ms file checks; it is not Windows latency.
     const runOne=ocr(['--wire','--run',run,'--fast-file',fastPath,'--verify-file',verifyPath,'--delay','.35']);
     const [phases]=await Promise.all([runOne,wait(words[1])]);
     assert.equal(phases.packets.length,2);

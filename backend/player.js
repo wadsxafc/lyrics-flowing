@@ -36,6 +36,7 @@ const coverPositions = require('./cover-positions.js');
 const {fastTarget,continuousClock,verifyTarget,sameFrame,VERIFY_MAX_AGE_MS} = require('./ocr-fast-reconcile');
 
 const TICK_MS = 250;
+const OCR_FAST_DELIVERY_MS = 25;
 const INI_POLL_MS = 100;
 const CHECKPOINT_SEEK_DEVIATION_MS = 12000;
 const CHECKPOINT_SEEK_CONFIRMATIONS = 2;
@@ -716,6 +717,14 @@ class PlayerService extends EventEmitter {
     this.cache = new LyricsDiskCache(this.cacheDir);
     this.stateFile = path.join(this.cacheDir, `bridge-state-${process.pid}.json`);
     this.uiStateFile = path.join(this.cacheDir, `ui-state-${process.pid}.json`);
+    this.uiFastFile = path.join(this.cacheDir, `ui-fast-${process.pid}.json`);
+    this.uiFastPollTimer = null;
+    this.uiFastInFlight = false;
+    this.uiFastStat = new Map();
+    this.uiFastSeen = 0;
+    this.uiSlowSeen = 0;
+    this.uiHardObservedAt = 0;
+    this.uiHardRevision = 0;
     this.uiVerifyFile = path.join(this.cacheDir, `ui-verify-${process.pid}.json`);
     this.uiRun = '';
     this.uiGeneration = 0;
@@ -799,6 +808,9 @@ class PlayerService extends EventEmitter {
     if (this.started) return;
     this.started = true;
     this.ticker = setInterval(() => this._tick(), TICK_MS);
+    this.uiFastPollTimer = setInterval(() => {
+      if (this.started) return this._pollFastUi().catch(err=>this.log('[player] fast OCR:',err.message));
+    }, OCR_FAST_DELIVERY_MS);
     // KuGou.ini only gets new positions every ~30s, but watching it at 10Hz
     // makes seek checkpoints (and any future faster KuGou writer) take effect
     // immediately instead of waiting for the 250ms UI tick.
@@ -812,6 +824,10 @@ class PlayerService extends EventEmitter {
     this.started = false;
     if (this.ticker) clearInterval(this.ticker);
     this.ticker = null;
+    if (this.uiFastPollTimer) clearInterval(this.uiFastPollTimer);
+    this.uiFastPollTimer = null;
+    this.uiRun = '';
+    this.uiPendingFast = null;
     if (this.iniTimer) clearInterval(this.iniTimer);
     this.iniTimer = null;
     this._stopRetryTimer();
@@ -918,6 +934,7 @@ class PlayerService extends EventEmitter {
       fs.mkdirSync(this.cacheDir, { recursive: true });
       fs.rmSync(this.stateFile, { force: true });
       fs.rmSync(this.uiStateFile, { force: true });
+      fs.rmSync(this.uiFastFile, { force: true });
       fs.rmSync(this.uiVerifyFile, { force: true });
     } catch { /* ignore */ }
     this.lastBridgeHash = '';
@@ -925,6 +942,9 @@ class PlayerService extends EventEmitter {
     this.lastUiHash = '';
     this.lastUiVerifyHash = '';
     this.uiRun = crypto.randomUUID();
+    this.uiFastStat.clear();
+    this.uiFastSeen = 0;
+    this.uiSlowSeen = 0;
     this.uiGeneration = 0;
     this.uiPendingFast = null;
     this.uiLastFast = null;
@@ -938,6 +958,8 @@ class PlayerService extends EventEmitter {
       this.stateFile,
       '--ui-state-file',
       this.uiStateFile,
+      '--ui-fast-file',
+      this.uiFastFile,
       '--ui-verify-file',
       this.uiVerifyFile,
       '--ui-run',
@@ -1046,8 +1068,14 @@ class PlayerService extends EventEmitter {
       durationMs:this.actualDurationMs, status:this.rawStatus, rate:this.clock.rate,
       playbackChangedAt:this.playbackChangedAt, receivedAt:this.track?.receivedAt || now,
       settleUntil:this.uiSettleUntil, smtcEvidenceAt:this.smtcEvidenceAt,
-      smtcCurrent:this._hasCurrentSmtc(now), anchorAt:this.clock.anchorAt,
-      positionAt:at=>this.clock.positionAt(at),
+      smtcCurrent:this._hasCurrentSmtc(now), hardObservedAt:this.uiHardObservedAt,
+      positionAt:at=>{
+        // A 25ms frame may be captured before the last reply reached the
+        // main process. Project from the anchor through capture time rather
+        // than incorrectly treating the old frame as if it were read now.
+        const pos=this.clock.playing ? this.clock.anchorPos+(at-this.clock.anchorAt)*this.clock.rate : this.clock.anchorPos;
+        return Math.max(0,this.clock.durationMs>0?Math.min(this.clock.durationMs,pos):pos);
+      },
     };
   }
 
@@ -1055,7 +1083,7 @@ class PlayerService extends EventEmitter {
     // A newer honest playback change always wins over a pending OCR reply.
     return [this.trackRevision, this.smct?.sourceAppId, this.smct?.uiEpoch,
       this.playbackChangedAt, this.rawStatus, this.clock.rate, this.smtcTimelineAt,
-      this.smtcEvidenceAt, this.positionRevision].join('|');
+      this.smtcEvidenceAt, this.uiHardRevision, this.positionRevision].join('|');
   }
 
   _commitVerifiedUi(sample) {
@@ -1101,80 +1129,107 @@ class PlayerService extends EventEmitter {
     return verdict.correct;
   }
 
-  _pollUiState() {
-    if (!this.track) return;
-    if (
-      this.smct &&
-      this.smct.sourceAppId &&
-      !/kugou|kgmusic/i.test(String(this.smct.sourceAppId))
-    ) {
-      return;
-    }
-    const now = nowMs();
-    if (now < this.uiSettleUntil) return;
+  _allowsOcrNow(now=nowMs()) {
+    const source=this.smct?.sourceAppId;
+    return !!this.track && (!source || /kugou|kgmusic/i.test(String(source))) && now>=this.uiSettleUntil;
+  }
+
+  async _readFastOcrLane(file, current) {
+    try {
+      const stat=await fs.promises.stat(file,{bigint:true});
+      if (!current() || !stat.isFile()) return null;
+      const key=[stat.dev,stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs,stat.birthtimeNs].join(':');
+      const previous=this.uiFastStat.get(file);
+      if (key===previous?.key) return null;
+      const raw=await fs.promises.readFile(file,'utf8');
+      if (!current()) return null;
+      this.uiFastStat.set(file,{key,raw});
+      if (raw===previous?.raw) return null;
+      return JSON.parse(raw);
+    } catch {return null;}
+  }
+
+  async _pollFastUi() {
+    if (this.uiFastInFlight || !this.started || !this.uiRun || !this._allowsOcrNow()) return;
+    this.uiFastInFlight=true;
+    const run=this.uiRun, revision=this.trackRevision;
+    const current=()=>this.started && this.uiRun===run && this.trackRevision===revision && this._allowsOcrNow();
+    try {
+      const sample=await this._readFastOcrLane(this.uiFastFile,current);
+      if (!current()) return;
+      const verifier=sample?.stage==='fast' || this.uiPendingFast || this.uiLastFast
+        ?await this._readFastOcrLane(this.uiVerifyFile,current):null;
+      if (current()) this._receiveFastStages(sample,verifier,nowMs());
+    } finally {this.uiFastInFlight=false;}
+  }
+
+  _receiveFastStages(sample,verifier,now=nowMs()) {
+    if (!this._allowsOcrNow(now)) return;
     if (this.uiPendingFast && (now>=this.uiPendingFast.until ||
         this.uiPendingFast.key!==this._uiTransactionKey() || !this.bridgeReady)) {
-      this.uiPendingFast = null;
-      this.uiLastFast = null;
+      this.uiPendingFast=null;
+      this.uiLastFast=null;
     }
-
-    let notified = false;
-    const sample = this._readOcrLane(this.uiStateFile,'lastUiHash');
-    if (sample?.stage==='fast' || this.uiPendingFast) {
-      const verifier = this._readOcrLane(this.uiVerifyFile,'lastUiVerifyHash');
-      if (verifier?.uiRun === this.uiRun) this.uiVerifier = verifier;
-    }
-    if (sample && (!sample.stage || (sample.uiRun===this.uiRun && sample.uiEpoch===this.smct?.uiEpoch &&
-        Number.isSafeInteger(sample.generation) && sample.generation>this.uiGeneration))) {
-      if (sample.stage) {
-        this.uiGeneration = sample.generation;
-        this.uiLastFast = sample.stage==='fast' ? sample : null;
-        // The next captured frame supersedes the older speculative position.
-        this.uiPendingFast = null;
-      }
-      if (sample.stage==='fast') {
-        const used = this._startFastUi(sample,this.uiVerifier,now);
-        notified = used==='verified' || used==='provisional';
+    if (this.uiLastFast && now-this.uiLastFast.observedAt>=VERIFY_MAX_AGE_MS) this.uiLastFast=null;
+    if (verifier?.uiRun===this.uiRun && verifier.uiEpoch===this.smct?.uiEpoch &&
+        (!this.uiVerifier || this.uiVerifier.generation<=verifier.generation)) this.uiVerifier=verifier;
+    if (sample && sample.uiRun===this.uiRun && sample.uiEpoch===this.smct?.uiEpoch &&
+        Number.isSafeInteger(sample.generation) && sample.generation>this.uiFastSeen) {
+      this.uiFastSeen=sample.generation;
+      const context=this._uiEvidenceContext(now);
+      if (this.bridgeReady && fastTarget(sample,context)!==null) {
+        this.uiPendingFast=null;
+        this.uiLastFast=sample;
+        this.uiGeneration=sample.generation;
+        const used=this._startFastUi(sample,this.uiVerifier,now);
         if (used==='verified' || used==='verified-silent') {
-          this.uiVerifier = null;
-          this.uiLastFast = null;
+          this.uiVerifier=null;
+          this.uiLastFast=null;
         }
-      } else if (!sample.stage || sample.stage==='normal') {
-        if (!sample.ok) {
-          const uiError = sample.error ? String(sample.error) : '';
-          if (uiError && uiError !== this.uiLastError) {
-            this.uiLastError = uiError;
-            this.log('[player] ui clock unavailable:', uiError);
-          }
-        } else {
-          this.uiLastError = '';
-          if (sample.stage==='normal' && sample.recognizer==='digits-roi') {
-            // Template continuity is health evidence, not a seek source. Do
-            // not update the local clock or render anew for each normal digit.
-            if (continuousClock(sample,this._uiEvidenceContext(now))) {
-              this.uiSync.lastGoodAt = Math.max(this.uiSync.lastGoodAt,sample.observedAt);
-              this.iniSync.clearPendingSeek();
-            }
-          } else this._applyUiSample(sample);
-        }
+      } else {
+        // The seconds changed *as expected*. Keep the existing anchor and any
+        // pending genuine correction. Do not paint 40 times per second.
+        if (continuousClock(sample,context)) {
+          this.uiSync.lastGoodAt=Math.max(this.uiSync.lastGoodAt,sample.observedAt);
+          this.iniSync.clearPendingSeek();
+        } else if (!this.uiPendingFast && sample.stage==='fast') this.uiLastFast=sample;
       }
     }
-    if (this.uiVerifier) {
-      if (this.uiPendingFast && sameFrame(this.uiPendingFast.sample,this.uiVerifier)) {
-        notified = this._finishFastUi(this.uiVerifier,now) || notified;
-        this.uiVerifier = null;
-        this.uiLastFast = null;
-      } else if (sameFrame(this.uiLastFast,this.uiVerifier)) {
-        // A high-confidence digit candidate was declined (for example a fresh
-        // Windows anchor). Independently credible OCR still goes through the
-        // original multi-observation path. It cannot directly override SMTC.
-        if (this.uiVerifier.ok && this.uiVerifier.verifiedClock===true && this.bridgeReady &&
-            this.uiVerifier.uiEpoch===this.smct?.uiEpoch) this._applyUiSample(this.uiVerifier);
-        this.uiVerifier = null;
-        this.uiLastFast = null;
-      } else if (this.uiVerifier.generation <= this.uiGeneration) this.uiVerifier = null;
+    if (!this.uiVerifier) return;
+    if (this.uiPendingFast && sameFrame(this.uiPendingFast.sample,this.uiVerifier)) {
+      this._finishFastUi(this.uiVerifier,now);
+      this.uiVerifier=null;
+      this.uiLastFast=null;
+    } else if (sameFrame(this.uiLastFast,this.uiVerifier)) {
+      // A fast candidate declined by an authoritative SMTC clock still lets
+      // independently dated generic OCR follow the conservative old rules.
+      if (this.uiVerifier.ok && this.uiVerifier.verifiedClock===true && this.bridgeReady &&
+          this.uiVerifier.generation>=this.uiGeneration) this._applyUiSample(this.uiVerifier);
+      this.uiVerifier=null;
+      this.uiLastFast=null;
+    } else if (this.uiVerifier.generation<=this.uiFastSeen) this.uiVerifier=null;
+  }
+
+  _pollUiState() {
+    if (!this._allowsOcrNow()) return;
+    const sample=this._readOcrLane(this.uiStateFile,'lastUiHash');
+    if (!sample) return;
+    if (sample.stage) {
+      if (sample.stage!=='normal' || sample.uiRun!==this.uiRun || sample.uiEpoch!==this.smct?.uiEpoch ||
+          !Number.isSafeInteger(sample.generation) || sample.generation<=this.uiSlowSeen) return;
+      this.uiSlowSeen=sample.generation;
+      if (sample.generation<=this.uiGeneration || sample.captureStartAt<this.uiHardObservedAt) return;
     }
-    return notified;
+    if (!sample.ok) {
+      const uiError=sample.error?String(sample.error):'';
+      if (uiError && uiError!==this.uiLastError) {
+        this.uiLastError=uiError;
+        this.log('[player] ui clock unavailable:',uiError);
+      }
+      return;
+    }
+    this.uiLastError='';
+    this._applyUiSample(sample);
   }
 
   _applyUiSample(sample) {
@@ -1198,6 +1253,7 @@ class PlayerService extends EventEmitter {
           Number(sample.captureStartAt) <= this.smtcEvidenceAt ||
           !ocrPhase(sample, Number(sample.observedAt), now, this.clock.rate))) return;
     const previousPosition = this.clock.positionAt(now);
+    const previousClockDuration = this.clock.durationMs;
     const previousDuration = Math.max(
       Number(this.track.knownDurationMs) || 0,
       Number(this.clock.durationMs) || 0
@@ -1233,6 +1289,10 @@ class PlayerService extends EventEmitter {
       this.log(
         `[player] ui event position ${previousPosition} -> ${Math.round(result.positionMs)}ms`
       );
+    }
+    if (this.clock.positionAt(now)!==previousPosition || this.clock.durationMs!==previousClockDuration) {
+      this.uiHardObservedAt=Math.max(this.uiHardObservedAt,Number(sample.observedAt)||0);
+      this.uiHardRevision++;
     }
     this._maybeRecheckRecording();
   }
@@ -1448,6 +1508,8 @@ class PlayerService extends EventEmitter {
     };
     this.uiPendingFast = null;
     this.uiLastFast = null;
+    this.uiHardObservedAt = 0;
+    this.uiHardRevision++;
     this.track = track;
     this.trackRevision += 1;
     this.rawStatus = msg.status || 'idle';
@@ -1590,14 +1652,14 @@ class PlayerService extends EventEmitter {
     if (!this.started) return;
     const now = nowMs();
     this._pollBridgeState();
-    const fastNotified = this._pollUiState();
+    this._pollUiState();
     if (this.track) {
       if (this.stoppedSince && now - this.stoppedSince > STOPPED_GRACE_MS && this.rawStatus !== 'playing') {
         this.log('[player] stopping stale track');
         this._clearTrack();
       }
     }
-    if (this.track && !fastNotified) this._emitPlayer();
+    if (this.track) this._emitPlayer();
   }
 
   _tryApplyIni() {
@@ -1627,6 +1689,8 @@ class PlayerService extends EventEmitter {
     if (!result) return;
 
     if (result.sync) {
+      this.uiHardObservedAt=Math.max(this.uiHardObservedAt,observedAt);
+      this.uiHardRevision++;
       this._syncPosition(result.position + (playing ? Math.max(0, now - observedAt) * this.clock.rate : 0), now);
       this.log(
         '[player] checkpoint sync',
@@ -1898,6 +1962,8 @@ class PlayerService extends EventEmitter {
     this.track = null;
     this.uiPendingFast = null;
     this.uiLastFast = null;
+    this.uiHardObservedAt = 0;
+    this.uiHardRevision++;
     this.timelineReliable = false;
     this.smtcReceivedAt = 0;
     this.smtcEvidenceAt = 0;

@@ -32,15 +32,14 @@ function currentClock(sample, state, maxAge) {
       sample.positionMs>sample.durationMs || Math.abs(sample.durationMs-state.durationMs)>BUCKET_MS) return false;
   const {captureStartAt:start,captureEndAt:end,observedAt:at} = sample;
   return Number.isSafeInteger(start) && Number.isSafeInteger(end) && Number.isSafeInteger(at) &&
-    start>=Math.max(state.playbackChangedAt,state.receivedAt,state.settleUntil,state.smtcEvidenceAt) &&
+    start>=Math.max(state.playbackChangedAt,state.receivedAt,state.settleUntil,state.smtcEvidenceAt,state.hardObservedAt || 0) &&
     end-start<=MAX_CAPTURE_SPAN && start<=at && at<=end && end<=state.now+STAMP_PAD &&
     state.now-at<=maxAge;
 }
 
 function fastTarget(sample, state) {
   if (sample?.stage!=='fast' || sample.recognizer!=='digits-roi' ||
-      !currentClock(sample,state,FIRST_MAX_AGE_MS) ||
-      sample.captureStartAt<state.anchorAt) return null;
+      !currentClock(sample,state,FIRST_MAX_AGE_MS)) return null;
   const captured=bucket(sample,sample.observedAt,false,1);
   const local=state.positionAt(sample.observedAt);
   const gap=Math.max(captured.low-local,local-captured.high);
@@ -49,7 +48,7 @@ function fastTarget(sample, state) {
 }
 
 function continuousClock(sample, state) {
-  if (sample?.stage!=='normal' || sample.recognizer!=='digits-roi' ||
+  if (!['normal','fast','digits'].includes(sample?.stage) || sample.recognizer!=='digits-roi' ||
       !currentClock(sample,state,FIRST_MAX_AGE_MS)) return false;
   const range=bucket(sample,sample.observedAt,false,1);
   const local=state.positionAt(sample.observedAt);

@@ -24,20 +24,22 @@ function setup(t, status='paused', options={}) {
   let seq=0;
   const got=[];
   s.on('player',state=>got.push(state));
-  function write(file,payload){
-    fs.writeFileSync(file+'.tmp',JSON.stringify(payload));
-    fs.renameSync(file+'.tmp',file);
-  }
   const fast=(positionMs, extra={})=>({ok:true, stage:'fast',uiRun:s.uiRun,uiEpoch:s.smct.uiEpoch,
     generation:++seq, durationMs:180000,positionMs,recognizer:'digits-roi',
     observedAt:now-22,captureStartAt:now-26,captureEndAt:now-18,...extra});
   const reply=(a,positionMs=a.positionMs,extra={})=>({...a, stage:'verify',positionMs,
     recognizer:'windows-roi',verifiedClock:true,...extra});
-  const publishFast=p=>write(s.uiStateFile,p);
-  const publishVerify=p=>write(s.uiVerifyFile,p);
+  let fastLane=null, verifyLane=null;
+  const publishFast=p=>{fastLane=p;};
+  const publishVerify=p=>{verifyLane=p;};
+  function run() {
+    const first=fastLane, second=verifyLane;
+    fastLane=verifyLane=null;
+    s._receiveFastStages(first,second,now);
+  }
   t.after(()=>{s.stop(); fs.rmSync(cacheDir,{recursive:true,force:true});});
-  return {s,fast,reply,publishFast,publishVerify,got,put: p=>{publishFast(p);s._pollUiState();},
-    check:(a,p,extra)=>{publishVerify(reply(a,p,extra));s._pollUiState();},
+  return {s,fast,reply,publishFast,publishVerify,got,run,put: p=>{publishFast(p);run();},
+    check:(a,p,extra)=>{publishVerify(reply(a,p,extra));run();},
     now:()=>now, step:(ms=200)=>{now+=ms;}, bridge:more=>s._onBridgeState({...data,...more})};
 }
 
@@ -64,7 +66,7 @@ test('a confirmed template seeks provisionally, then same-frame major OCR correc
   assert.deepEqual(f.got.map(p=>[p.positionMs,p.clockProvisional]),[[71500,true]]);
   f.step();
   f.check(a,61000); // one wrong tens digit
-  f.s._pollUiState(); // repeated read is not a duplicate correction
+  f.run(); // repeated read is not a duplicate correction
   assert.deepEqual(f.got.map(p=>[p.positionMs,p.clockProvisional]),[[71500,true],[61500,false]]);
   assert.equal(f.s.uiSync.lastGoodAt,a.observedAt);
 });
@@ -81,15 +83,16 @@ test('adjacent whole-second buckets or exact verification cannot bounce a paused
 test('two messages available together coalesce: one verified line, zero speculative announcements', t=>{
   const f=setup(t);
   const a=f.fast(100000);
-  f.publishFast(a);f.publishVerify(f.reply(a,60000));f.s._tick();
+  f.publishFast(a);f.publishVerify(f.reply(a,60000));f.run();
   assert.deepEqual(f.got.map(p=>[p.positionMs,p.clockProvisional]),[[60500,false]]);
 });
 
 test('false speculation contradicted before consumption never changes an already-correct clock', t=>{
   const f=setup(t);
   const a=f.fast(100000);
-  f.publishFast(a);f.publishVerify(f.reply(a,10000));f.s._tick();
-  assert.deepEqual(f.got.map(p=>[p.positionMs,p.clockProvisional]),[[10000,false]]);
+  f.publishFast(a);f.publishVerify(f.reply(a,10000));f.run();
+  assert.deepEqual(f.got,[]);
+  assert.equal(f.s.clock.positionAt(),10000);
 });
 
 test('playing correction accounts for elapsed time at the same rate, not the old captured second', t=>{
@@ -107,7 +110,7 @@ test('rapid second scrub wins and a late reply for the first cannot rewind', t=>
   const a=f.fast(71000);
   f.put(a); f.step(180);
   const b=f.fast(25000);
-  f.publishFast(b); f.publishVerify(f.reply(a,69000)); f.s._pollUiState();
+  f.publishFast(b); f.publishVerify(f.reply(a,69000)); f.run();
   assert.deepEqual(f.got.map(p=>p.positionMs),[71500,25500]);
   f.step(150);
   f.check(b,25000);
