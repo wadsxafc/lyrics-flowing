@@ -136,7 +136,8 @@ function Run-StandardUserChecks {
 }
 
 if ($StandardUserWorker) {
-    Require ($env:USERNAME -match '^ficiqa[0-9a-f]{8}$') 'Worker mode is restricted to the disposable CI user.'
+    $tokenName = [Security.Principal.WindowsIdentity]::GetCurrent().Name.Split('\')[-1]
+    Require ($tokenName -match '^ficiqa[0-9a-f]{8}$') 'Worker mode is restricted to the disposable CI user.'
     $testResult = Join-Path $ResultDirectory 'native-setup-result.txt'
     try {
         $lines = @(Run-StandardUserChecks)
