@@ -80,41 +80,22 @@ try {
     $p=[Diagnostics.Process]::Start($start)
     if($null -eq $p){throw 'Windows Shell returned no process handle.'}
     Phase 'after-Windows-shell' @{pid=$p.Id}
-    if(-not $p.WaitForExit(45000)){Phase 'process-did-not-exit';exit 2}
+    if(-not $p.WaitForExit(45000)){Phase 'process-did-not-exit';return 2}
     Phase 'target-exited' @{code=$p.ExitCode}
     if($case.kind -ceq 'official-v1.0.14'){
         $a=Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FiciFloatingLyrics' -ErrorAction SilentlyContinue
         $v=if($a){$a.DisplayVersion}else{'absent'}
         Phase 'verified-installation-registration' @{version=$v}
     }
-    exit $p.ExitCode
+    return $p.ExitCode
 } catch {
     $hr=$_.Exception.HResult
     $inner=$_.Exception.InnerException
     $numeric=if($inner -is [ComponentModel.Win32Exception]){$inner.NativeErrorCode}elseif($_.Exception -is [ComponentModel.Win32Exception]){$_.Exception.NativeErrorCode}else{$null}
     Phase 'exception' @{type=$_.Exception.GetType().Name;hresult=$hr;win32=$numeric}
-    exit 1
+    return 1
 }
 '@ | Set-Content -LiteralPath $broker -Encoding utf8NoBOM
-    @'
-'use strict';
-const fs=require('node:fs'), path=require('node:path'), {spawn}=require('node:child_process');
-const [base, shell, broker]=process.argv.slice(2);
-const note=(phase,extra={})=>fs.appendFileSync(path.join(base,'node.jsonl'),JSON.stringify({time:new Date().toISOString(),phase,...extra})+'\n');
-function done(code){process.exitCode=code;}
-try{
-  const file=path.join(base,'broker.stderr'), err=fs.openSync(file,'wx');
-  note('case-staged');
-  const child=spawn(shell,['-NoLogo','-NoProfile','-NonInteractive','-File',broker,'-CaseDir',base],{
-    cwd:base,shell:false,windowsHide:false,detached:true,stdio:['ignore',err,err]
-  });
-  fs.closeSync(err);
-  const timer=setTimeout(()=>{note('no-receipt-deadline');child.unref();done(2);},60000);
-  child.once('spawn',()=>note('broker-spawned',{pid:child.pid}));
-  child.once('error',e=>{clearTimeout(timer);note('broker-spawn-error',{code:e.code||null});done(1);});
-  child.once('exit',(code,signal)=>{clearTimeout(timer);note('broker-exited',{code,signal});done(code??1);});
-}catch(e){note('node-error',{code:e.code||null});done(1);}
-'@ | Set-Content -LiteralPath (Join-Path $dst 'spawn.cjs') -Encoding utf8NoBOM
     foreach($kind in @('signed-control','official-v1.0.14')){
         if($kind -ceq 'signed-control' -and -not $cmd){Boot 'No signed control could be confirmed; official package probe still runs.';continue}
         Boot ('starting case '+$kind)
@@ -126,13 +107,10 @@ try{
         Set-Content -LiteralPath $target -Stream Zone.Identifier -Value @('[ZoneTransfer]','ZoneId=3',('HostUrl='+$hostUrl)) -Encoding utf8NoBOM
         Boot ('retained ZoneId=3 for '+$kind)
         @{kind=$kind;sha=(Sha $original);args=$cmdArgs}|ConvertTo-Json -Compress|Set-Content -LiteralPath (Join-Path $case 'config.json') -Encoding utf8NoBOM
-        Boot ('calling Node for '+$kind)
-        $ErrorActionPreference='Continue'
-        & $native.node (Join-Path $dst 'spawn.cjs') $case $native.pwsh $broker
-        $code=$LASTEXITCODE
-        $ErrorActionPreference='Stop'
-        [IO.File]::WriteAllText((Join-Path $case 'node-exit.txt'),[string]$code)
-        Boot ('returned from Node for '+$kind+': '+$code)
+        Boot ('invoking fixed broker directly in the disposable PowerShell session: '+$kind)
+        $code=& $broker -CaseDir $case
+        [IO.File]::WriteAllText((Join-Path $case 'direct-exit.txt'),[string]$code)
+        Boot ('returned from the direct broker for '+$kind+': '+$code)
     }
     exit 0
     } catch {
@@ -171,12 +149,19 @@ try {
     foreach($kind in @('signed-control','official-v1.0.14')){
         "Windows Shell probe: $kind"
         $case=Join-Path $results $kind
-        foreach($log in @('node.jsonl','broker.jsonl','broker.stderr','node-exit.txt')){
+        foreach($log in @('broker.jsonl','direct-exit.txt')){
             $file=Join-Path $case $log
             if(Test-Path -LiteralPath $file){Get-Content -LiteralPath $file -Tail 30}
             else{"Absent: $log"}
         }
     }
     Need ($workerExit -eq 0) 'The disposable worker failed before finishing the diagnostic.'
+    $official=Join-Path (Join-Path $results 'official-v1.0.14') 'broker.jsonl'
+    Need (Test-Path -LiteralPath $official -PathType Leaf) 'No direct Windows broker stages were recorded.'
+    $rows=@(Get-Content -LiteralPath $official | ForEach-Object { $_ | ConvertFrom-Json })
+    $registered=@($rows | Where-Object {$_.phase -ceq 'verified-installation-registration' -and $_.version -ceq '1.0.14'})
+    $closed=@($rows | Where-Object {$_.phase -ceq 'target-exited' -and $_.code -eq 0})
+    Need ($registered.Count -eq 1 -and $closed.Count -eq 1) 'The marked package did not complete ordinary Windows Shell and native registration.'
+
 }
 finally {Remove-LocalUser -Name $user -ErrorAction SilentlyContinue}
