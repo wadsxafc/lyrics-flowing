@@ -138,12 +138,12 @@ body.is-idle .cover-stage::after {
   opacity: 0.82;
 }
 
-body.is-paused .cover-img,
-body.is-paused .token-float {
+body.is-paused .cover-img {
   animation-play-state: paused;
   filter: brightness(calc(var(--cover-brightness) - 0.10)) saturate(0.88) contrast(1.03) blur(var(--cover-blur));
 }
 
+body.is-paused .token-float,
 body.is-cover-panning .cover-img {
   animation-play-state: paused;
 }
