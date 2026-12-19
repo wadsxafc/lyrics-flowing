@@ -27,7 +27,7 @@ function getRelease(raw, current) {
   const ver = raw.tag_name.slice(1);
   const delta = compare(ver, current);
   if (raw.html_url !== ORIGIN + '/releases/tag/v' + ver) fail('版本来源不符。');
-  if (delta <= 0) return {version:ver, update:false};
+  if (delta <= 0) return {version:ver, update:false,ahead:delta<0};
   const name = 'FloatingLyrics-' + ver + '-win64-Setup.exe';
   const url = ORIGIN + '/releases/download/v' + ver + '/' + name;
   const a = Array.isArray(raw.assets) ? raw.assets.filter(x => x?.name === name) : [];
@@ -165,8 +165,8 @@ class Updater extends EventEmitter {
       if(recent){
         const file=path.join(recent.dir,recent.release.name);await verify(file,recent.release);
         if(this.job||this.installing||!this.enabled)return;
-        this.ready={release:recent.release,target:file};this.stateTo('ready',{latest:recent.release.version,percent:100});
-      }else await this.prune(null);
+        this.ready={release:recent.release,target:file};this.stateTo('ready',{latest:recent.release.version,cached:true,percent:100});
+      }else if(!this.job&&!this.installing) await this.prune(null);
     }catch{ /* partial or invalid cached downloads never become installable; manual check can retry. */ }
   }
   tick(){if(this.installed && this.enabled && (!this.lastChecked || this.now()-this.lastChecked>=INTERVAL || this.lastChecked>this.now())) return this.check({auto:true});}
@@ -178,14 +178,14 @@ class Updater extends EventEmitter {
     this.ctrl=new AbortController(); const cancel=this.ctrl.signal; this.autoRunning=auto;
     this.job=(async()=>{
       const fetched=await metadata(this.get,this.current,AbortSignal.any([cancel,AbortSignal.timeout(15000)]));
-      this.stateTo(fetched.update?'downloading':'current',{latest:fetched.version,percent:0});
+      this.stateTo(fetched.update?'downloading':fetched.ahead?'ahead':'current',{latest:fetched.version,percent:0});
       if(!fetched.update){this.ready=null;await this.prune(null);return true;}
       const target=await stage(this.get,this.cache,fetched,AbortSignal.any([cancel,AbortSignal.timeout(360000)]),
         percent=>this.stateTo('downloading',{percent}),this.mark);
       cancel.throwIfAborted();
-      this.ready={release:fetched,target};this.stateTo('ready');await this.prune(path.dirname(target));return true;
+      await this.prune(path.dirname(target));this.ready={release:fetched,target};this.stateTo('ready',{cached:false});return true;
     })().catch(e=>{this.ready=null;this.stateTo(cancel.aborted?'idle':'error',{error:cancel.aborted?'':message(e)});return false;})
-      .finally(()=>{this.job=null;this.autoRunning=false;this.ctrl=null;});
+      .finally(()=>{this.job=null;this.autoRunning=false;this.ctrl=null;this.emit('state',this.state);});
     this.ready=null;this.lastChecked=this.now();this.save(this.enabled,this.lastChecked);this.stateTo('checking');return this.job;
   }
   async install() {

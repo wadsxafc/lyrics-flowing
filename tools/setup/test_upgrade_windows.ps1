@@ -291,6 +291,7 @@ if (!eligible(process.execPath) || eligible(path.join(process.env.TEMP,'portable
     Require ($afterState.lyricLayout -eq 'edge' -and $afterState.backdrop -eq 'soft' -and $afterState.coverPans.'demo:cover'.x -eq 31.25) 'A real restart lost the preferences/crop.'
     foreach ($p in @($lyricsFile,$offsetFile)) { Require ((Get-FileHash -LiteralPath $p).Hash -eq $profileHashes[$p]) 'A real restart lost local lyrics/alignment data.' }
     'PASS: the upgraded real Electron renderer launched and retained user-owned state.'
+    if ($FromVersion -ceq '1.0.14') { & (Join-Path $Dist 'test_update_menu_e2e.ps1') -Dist $Dist -FromVersion $ToVersion -NextVersion '1.0.16' }
 }
 
 if ($StandardUserWorker) {
@@ -320,6 +321,10 @@ $result = Join-Path $stage 'result'
 New-Item -ItemType Directory -Path $stage, $result | Out-Null
 Copy-Item -LiteralPath (Join-Path $Dist "FloatingLyrics-$FromVersion-win64-Setup.exe"), (Join-Path $Dist "FloatingLyrics-$ToVersion-win64-Setup.exe") -Destination $stage
 Copy-Item -LiteralPath (Join-Path $Dist 'engine-manifest.json') -Destination $stage
+if ($FromVersion -ceq '1.0.14') {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'test_update_menu_e2e.ps1') -Destination $stage
+    Copy-Item -LiteralPath (Join-Path $Dist 'FloatingLyrics-1.0.16-win64-Setup.exe'), (Join-Path $Dist 'next-engine-manifest.json') -Destination $stage
+}
 Copy-Item -LiteralPath $PSCommandPath -Destination (Join-Path $stage 'test_windows.ps1')
 $password = ConvertTo-SecureString ('F!9a' + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
 $null = New-LocalUser -Name $user -Password $password -AccountNeverExpires -UserMayNotChangePassword

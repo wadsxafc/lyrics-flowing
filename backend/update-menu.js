@@ -10,7 +10,7 @@ const {ORIGIN,RELEASES,Updater,managedInstall,INTERVAL}=require('./verified-upda
 function chromeGet(net, session) {
   return (url,init)=>new Promise((resolve,reject)=>{
     if(init.signal.aborted){reject(init.signal.reason);return;}
-    const req=net.request({method:'GET',url,session,redirect:'manual',credentials:'omit',useSessionCookies:false});
+    const req=net.request({method:'GET',url,session,redirect:'manual',credentials:'omit',useSessionCookies:false,cache:'no-store',referrerPolicy:'no-referrer'});
     let settled=false;
     function stop(){req.abort();if(!settled){settled=true;reject(init.signal.reason||new Error('cancelled'));}}
     init.signal.addEventListener('abort',stop,{once:true});
@@ -51,7 +51,8 @@ function attachUpdater({electron,refresh,notify,quit,prefs,save,disabledForRun=f
   const timers=[];let notice='',asking=false;
   updater.on('state',s=>{refresh();if(s.phase==='ready'&&s.latest!==notice){notice=s.latest;notify(s.latest);}});
   if(installed){
-    timers.push(setTimeout(()=>updater.startup(),20000));timers.push(setInterval(()=>updater.tick(),INTERVAL));
+    timers.push(setTimeout(()=>updater.startup(),20000));
+    timers.push(setTimeout(()=>require('./program-backups').pruneProgramBackups({programs:path.join(local,'Programs'),current}).catch(()=>{}),150000));timers.push(setInterval(()=>updater.tick(),INTERVAL));
     for(const t of timers)t.unref?.();
   }
   async function restart() {
@@ -59,7 +60,7 @@ function attachUpdater({electron,refresh,notify,quit,prefs,save,disabledForRun=f
     try {
       const {version,size}=updater.ready.release;
       const r=await dialog.showMessageBox({type:'info',title:'浮词更新',message:'安装浮词 '+version+'？',
-        detail:'官方 GitHub 安装包已核对大小（'+(size/1024/1024).toFixed(1)+' MiB）和 SHA-256。当前发布流程没有 Windows 发行者签名；Windows 会按本机安全策略处理。安装器打开后浮词会退出，个人歌词和设置会保留。',
+        detail:'官方 GitHub 安装包已核对大小（'+(size/1024/1024).toFixed(1)+' MiB）和 SHA-256。SHA-256 不是 Windows 发行者签名。当前项目未配置签名证书，请以 Windows 的发布者和安全提示为准。安装器打开后浮词会退出，个人歌词和设置会保留。',
         buttons:['安装并重启','稍后'],defaultId:1,cancelId:1,noLink:true});
       if(r.response===0)await updater.install();
     } finally {asking=false;}
@@ -67,7 +68,7 @@ function attachUpdater({electron,refresh,notify,quit,prefs,save,disabledForRun=f
   return {
     dispose(){for(const t of timers)clearTimeout(t);updater.stop();},
     item(){
-      const s=updater.state;const labels={idle:'尚未检查',checking:'正在检查…',current:'已是最新正式版',downloading:'正在下载 '+s.percent+'%',ready:'已下载并校验',error:s.error,launching:'正在打开 Windows 安装器…'};
+      const s=updater.state;const labels={idle:'尚未检查',checking:'正在检查…',current:'已是最新正式版',ahead:'本机版本更新，不会降级',downloading:'正在下载 '+s.percent+'%',ready:'已下载并校验',error:s.error,launching:'正在打开 Windows 安装器…'};
       const updates=[];
       if(installed) {
         updates.push({label:labels[s.phase]||'尚未检查',enabled:false});
@@ -77,7 +78,7 @@ function attachUpdater({electron,refresh,notify,quit,prefs,save,disabledForRun=f
       }else updates.push({label:'非正式安装目录 · 不会自动安装',enabled:false});
       updates.push({label:'复制官方下载页',click:()=>clipboard.writeText(RELEASES)});
       return {label:s.phase==='ready'?'更新已就绪 · '+s.latest:'版本与更新',submenu:[{label:'当前 '+current+(installed?' · 安装版':''),enabled:false},
-        ...(s.latest?[{label:'官方最新 '+s.latest,enabled:false}]:[]),...updates]};
+        ...(s.latest?[{label:(s.cached?'上次查到 ':'官方最新 ')+s.latest,enabled:false}]:[]),...updates]};
     }
   };
 }

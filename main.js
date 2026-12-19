@@ -1127,8 +1127,8 @@ app.whenReady().then(() => {
   } catch(err) { log('update service unavailable',err.message); }
   createTray();
 
-  if (mainWindow && mainWindow.webContents && debugMode) {
-    mainWindow.webContents.on('did-finish-load', () => log('renderer ready for screenshot/debug'));
+  if (mainWindow && mainWindow.webContents) {
+    mainWindow.webContents.once('did-finish-load', () => log('renderer ready'));
   }
 }).catch((err) => {
   log('startup failed', err);

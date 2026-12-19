@@ -12,9 +12,17 @@ async function boundedReceipt(dir){
 }
 async function ownedDir(base,rel,plainDir) {
   const dir=path.join(base,'v'+rel.version+'-'+rel.hash);
-  let ours=false;try {await fs.mkdir(dir,{mode:0o700});ours=true;}catch(e){if(e.code!=='EEXIST')throw e;}
+  let exists=true;try{await fs.lstat(dir);}catch(e){if(e.code!=='ENOENT')throw e;exists=false;}
+  if(!exists){
+    // Publish a complete receipt, not an empty final directory, if the process
+    // exits between mkdir and write. A crashed fresh-* is never an update.
+    const fresh=await fs.mkdtemp(path.join(base,'fresh-'));
+    try {
+      await fs.writeFile(path.join(fresh,receipt),manifest(rel),{flag:'wx',mode:0o600});
+      try{await fs.rename(fresh,dir);}catch(e){if(!['EEXIST','ENOTEMPTY','EPERM'].includes(e.code))throw e;}
+    }finally{await fs.unlink(path.join(fresh,receipt)).catch(()=>{});await fs.rmdir(fresh).catch(()=>{});}
+  }
   await plainDir(dir);
-  if(ours)await fs.writeFile(path.join(dir,receipt),manifest(rel),{flag:'wx',mode:0o600});
   if(await boundedReceipt(dir)!==manifest(rel))throw Error('不能确认该缓存属于浮词。');
   return dir;
 }

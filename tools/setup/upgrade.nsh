@@ -93,6 +93,16 @@ Function .onInit
   StrCpy $SetupMutex $3
   StrCmp $3 0 unsafe
   StrCmp $4 183 duplicate
+  ; Reject a foreign/partial uninstall registration, even one with no InstallLocation value.
+  System::Call 'advapi32::RegOpenKeyExW(p 0x80000001,w "${ARP}",i 0,i 0x20219,*p .r8)i.r9'
+  ${If} $9 == 0
+    System::Call 'advapi32::RegCloseKey(p r8)'
+    ReadRegStr $2 HKCU "${ARP}" "InstallLocation"
+    StrCmp "$2" "${APPROOT}" 0 unsafe
+  ${ElseIf} $9 != 2
+  ${AndIf} $9 != 3
+    Goto unsafe
+  ${EndIf}
   System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r0'
   ${If} $0 == -1
     ReadRegStr $2 HKCU "${ARP}" "InstallLocation"
@@ -206,6 +216,7 @@ Function CleanupOwnStage
   !include "payload-remove.nsh"
   Delete "$INSTDIR\FloatingLyrics.exe"
   Delete "$INSTDIR\build-info.json"
+  Delete "$INSTDIR\.fici-program-files.json"
   Delete "$INSTDIR\Uninstall.exe"
   Delete "$INSTDIR\.fici-install.ini"
   RMDir "$INSTDIR"
@@ -235,8 +246,13 @@ Section "浮词" MainSection
   SetOverwrite off
   ClearErrors
   SetOutPath "$INSTDIR"
+  IfErrors failed
   File "FloatingLyrics.exe"
+  IfErrors failed
   File "build-info.json"
+  IfErrors failed
+  File ".fici-program-files.json"
+  IfErrors failed
   !include "payload-install.nsh"
   IfErrors failed
   ClearErrors
@@ -244,6 +260,7 @@ Section "浮词" MainSection
   WriteINIStr "$INSTDIR\.fici-install.ini" "Package" "Commit" "${REV}"
   WriteINIStr "$INSTDIR\.fici-install.ini" "Package" "Family" "${FAMILY}"
   WriteINIStr "$INSTDIR\.fici-install.ini" "Package" "Version" "${VERSION}"
+  WriteINIStr "$INSTDIR\.fici-install.ini" "Package" "PayloadSHA" "${OWNERSHIP_SHA}"
   IfErrors failed
   SetOutPath "$TEMP"
   StrCpy $INSTDIR "${APPROOT}"

@@ -25,7 +25,7 @@ function offline(raw,bytes=pe,opts={}) {
  return {stats,get};
 }
 async function setup(t, options={}) {
- const dir=await fs.mkdtemp(path.join(os.tmpdir(),'lyrics-independent-qa-'));t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+ const dir=await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()),'lyrics-independent-qa-'));t.after(()=>fs.rm(dir,{recursive:true,force:true}));
  const raw=rel(), net=offline(raw, options.bytes||pe, options); const states=[];
  const opts={current:old, installed:options.installed!==false, get:net.get,cache:path.join(dir,'cache'),mark:async(p)=>{net.stats.marked.push(p); if(options.noMark)throw Error('mark denied');},open:async()=>{net.stats.open++;return options.denyOpen?'Windows cancelled':'';}, quit:()=>net.stats.quit++,now:()=>1000000,enabled:options.enabled!==false};
  const app=new u.Updater(opts);app.on('state',s=>states.push(s.phase));

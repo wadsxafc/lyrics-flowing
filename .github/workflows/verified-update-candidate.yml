@@ -1,0 +1,37 @@
+name: Floating Lyrics checked updater · Windows acceptance
+on:
+  workflow_dispatch:
+  push:
+    branches: [candidate/verified-updater]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 52
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check the app and the updater without network
+        run: node --test
+      - name: Build the checked source and native fixtures
+        run: tools/setup/build_validation.ps1
+      - name: Upgrade a real 1.0.13 installation without removing user files
+        run: tools/setup/test_upgrade_windows.ps1 -Dist (Join-Path $env:RUNNER_TEMP 'checked-update-out') -FromVersion 1.0.13 -ToVersion 1.0.15
+      - name: Upgrade a real 1.0.14 installation and validate the forward bridge
+        run: tools/setup/test_upgrade_windows.ps1 -Dist (Join-Path $env:RUNNER_TEMP 'checked-update-out') -FromVersion 1.0.14 -ToVersion 1.0.15
+      - name: Keep only the tested 1.0.15 candidate; never upload the synthetic v16
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: verified-1.0.15-candidate
+          retention-days: 2
+          compression-level: 0
+          path: |
+            ${{ runner.temp }}/checked-update-out/FloatingLyrics-1.0.15-win64-Setup.exe
+            ${{ runner.temp }}/checked-update-out/setup-sha256.txt
+            ${{ runner.temp }}/checked-update-out/engine-manifest.json
+          if-no-files-found: error

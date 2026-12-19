@@ -16,6 +16,7 @@ Name "${PRODUCT} ${VERSION}"
 OutFile "FloatingLyrics-1.0.15-win64-Setup.exe"
 InstallDir "${APPROOT}"
 RequestExecutionLevel user
+CRCCheck force
 SetCompressor /SOLID lzma
 SetCompressorDictSize 32
 VIProductVersion "1.0.15.0"
@@ -55,6 +56,11 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "浮词项目贡献者；MIT"
 
 Function un.onInit
   SetShellVarContext current
+  System::Call 'kernel32::OpenMutexW(i 0x100000,i 0,w "Local\FiciFloatingLyrics_SetupTransaction")p.r3'
+  ${If} $3 != 0
+    System::Call 'kernel32::CloseHandle(p r3)'
+    Goto busy
+  ${EndIf}
   StrCmp "$LOCALAPPDATA" "" unsafe
   StrCmp "$INSTDIR" "${APPROOT}" +2
     Goto unsafe
@@ -96,6 +102,7 @@ Section "Uninstall"
   !include "payload-remove.nsh"
   Delete "$INSTDIR\FloatingLyrics.exe"
   Delete "$INSTDIR\build-info.json"
+  Delete "$INSTDIR\.fici-program-files.json"
   Delete "$INSTDIR\.fici-install.ini"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"

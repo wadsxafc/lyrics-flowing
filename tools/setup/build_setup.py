@@ -79,7 +79,7 @@ def macros(tmp: Path, rows, dirs):
         # makensis uses native wildcard/path syntax for File on Windows;
         # unlike Icon, that compiler opcode does not accept forward slashes.
         local_source = Path("payload").joinpath(*PurePosixPath(name).parts)
-        install.extend([f'SetOutPath "$INSTDIR\\{windows(parent)}"', f'File "{local_source}"'])
+        install.extend([f'SetOutPath "$INSTDIR\\{windows(parent)}"', 'IfErrors failed', f'File "{local_source}"', 'IfErrors failed'])
     (tmp / "payload-install.nsh").write_text("\n".join(install) + "\n", encoding="utf-8")
     remove = [f'Delete "$INSTDIR\\{windows(name)}"' for name in sorted(rows)]
     remove += [f'RMDir "$INSTDIR\\{windows(d)}"' for d in reversed(dirs)]
@@ -109,11 +109,16 @@ def main():
             (tmp / name).write_text((HERE / name).read_text(encoding="utf-8-sig"), encoding="utf-8-sig")
         rows, dirs = unpack(args.archive, tmp, args.expected_commit)
         macros(tmp, rows, dirs)
+        ownership = tmp / ".fici-program-files.json"
+        ownership.write_bytes((json.dumps({"family": "wadsxafc/lyrics-flowing/windows-x64", "sourceCommit": args.expected_commit, "files": rows}, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8"))
+        own_sha = sha(ownership)
         subprocess.run([tool, "launcher.nsi"], cwd=tmp, check=True)
-        subprocess.run([tool, ("/D" if Path(tool).suffix.lower() == ".exe" else "-D") + "APP_COMMIT=" + args.expected_commit, "installer.nsi"], cwd=tmp, check=True)
+        define = "/D" if Path(tool).suffix.lower() == ".exe" else "-D"
+        subprocess.run([tool, define+"APP_COMMIT="+args.expected_commit, define+"OWNERSHIP_SHA="+own_sha, "installer.nsi"], cwd=tmp, check=True)
         for f in (SETUP, "FloatingLyrics.exe"):
             assert (tmp / f).read_bytes()[:2] == b"MZ", f
         shutil.copyfile(tmp / SETUP, args.out / SETUP)
+        rows[".fici-program-files.json"] = own_sha
         rows["FloatingLyrics.exe"] = sha(tmp / "FloatingLyrics.exe")
         rows["build-info.json"] = sha(tmp / "build-info.json")
         setup_digest = sha(args.out / SETUP)
