@@ -88,7 +88,13 @@ const electron={
  await wait(()=>{const err=items().find(x=>x.enabled===false&&x.label&&/未打开|不可|失败|校验/.test(x.label)&&!x.label.includes('已下载'));if(err&&fs.existsSync(blocked))throw Error('OS did not allow launch.');return stats.quit===1;},54000,'accepted handoff did not exit the installed host; no Windows prompt was dismissed');
  assert.equal(stats.asset,1);assert.equal(stats.metadata,2);assert.equal(stats.shell,1);assert.equal(stats.dialog,2);
  api.dispose();trace('old-host-exiting',{...stats});process.exit(0);
-})().catch(e=>{try{api?.dispose();trace('failed',{message:e.message});}catch{};console.error(e);process.exit(1);});
+})().catch(e=>{
+ try {
+   const menu=api?.item().submenu.map(x=>x.label).filter(Boolean).slice(0,8);
+   api?.dispose();trace('failed',{message:e.message,menu,stats});
+ }catch{}
+ console.error(e);process.exit(1);
+});
 '@ | Set-Content -LiteralPath $jsFile -Encoding utf8NoBOM
 @'
 [CmdletBinding()]param([Parameter(Mandatory)][string]$Config)
@@ -123,10 +129,16 @@ $oldHashes=@{};foreach($p in @($window)+@($lrc.FullName)+@($alignment.FullName))
 $saved=[Environment]::GetEnvironmentVariable('ELECTRON_RUN_AS_NODE','Process')
 try {
  $env:ELECTRON_RUN_AS_NODE='1'
- $hostProc=Start-Process -FilePath $engine -ArgumentList ('"'+$jsFile+'" "'+$config+'"') -WorkingDirectory $state -PassThru
- Need ($hostProc.WaitForExit(175000)) 'Installed menu harness did not exit; environment may lack an interactive Windows shell.'
- if(Test-Path (Join-Path $state 'trace.jsonl')){Get-Content (Join-Path $state 'trace.jsonl')}
- Need ($hostProc.ExitCode -eq 0) 'Installed menu harness failed. It did not bypass a native security prompt.'
+ $hostOut=Join-Path $state 'menu-host.stdout'
+ $hostErr=Join-Path $state 'menu-host.stderr'
+ $hostProc=Start-Process -FilePath $engine -ArgumentList ('"'+$jsFile+'" "'+$config+'"') -WorkingDirectory $state -PassThru -WindowStyle Hidden -RedirectStandardOutput $hostOut -RedirectStandardError $hostErr
+ $exited=$hostProc.WaitForExit(175000)
+ foreach($known in 'trace.jsonl','menu-host.stderr','menu-host.stdout','shell-denied.json'){
+     $transcript=Join-Path $state $known
+     if(Test-Path -LiteralPath $transcript -PathType Leaf){Get-Content -LiteralPath $transcript -Tail 30}
+ }
+ Need $exited 'Installed menu harness did not exit; no system consent was bypassed.'
+ Need ($hostProc.ExitCode -eq 0) ("Installed menu harness failed with exit "+$hostProc.ExitCode+"; see the preceding phase and native outcome.")
 } finally {[Environment]::SetEnvironmentVariable('ELECTRON_RUN_AS_NODE',$saved,'Process')}
 Until { (Test-Path (Join-Path $state 'setup-exit.json')) -or (Test-Path (Join-Path $state 'shell-denied.json')) } 205000 'No installer completion; OS UI was not bypassed.'
 if(Test-Path (Join-Path $state 'shell-denied.json')){throw ('Windows Shell refused or required user action: '+[IO.File]::ReadAllText((Join-Path $state 'shell-denied.json')))}
