@@ -5,11 +5,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { LocalLyricsStore, createLyricActions, MAX_BYTES } = require('../backend/local-lyrics');
-const { PlayerService } = require('../backend/player');
+const { PlayerService, makeSongKey } = require('../backend/player');
 
 const text = '[ar:Example]\n[00:00.00]The city folds its map.\n[00:03.20][00:08.00]把灯留在窗边。';
-const first = { songKey:'test/first', title:'Orange', artist:'Demo', durationMs:12000 };
-const second = { ...first, songKey:'different/recording', title:'Blue' };
+const first = { songKey:'orange|demo|', title:'Orange', artist:'Demo', durationMs:12000 };
+const second = { ...first, songKey:'blue|demo|', title:'Blue' };
 
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(),'floating-lrc-'));
@@ -123,4 +123,56 @@ test('a damaged saved copy falls back to the automatic source, with no data loss
   service.refreshLyricsForCurrent(first.songKey);
   assert.equal(service.getLyricsState().lines[0].text,'backup');
   assert.equal(fs.readFileSync(filename,'utf8'),text);
+});
+
+test('missing album and artist refine without restarting the clock or losing local lyrics across restart',async t=>{
+  const {store,filename,dir}=fixture(t);
+  const service=new PlayerService({cacheDir:path.join(dir,'cache'),localLyrics:store});
+  t.after(()=>service.stop());
+  service.iniReader.read=()=>null; service._fetchHighResCover=()=>{};
+  service.cache.get=()=>({result:{source:'auto',lines:[{start:0,end:22000,text:'Automatic.'}]}});
+  const signal={title:'Fold the map',artist:'',album:'',durationMs:22000,positionMs:6700,status:'paused'};
+  service._onBridgeState(signal);
+  await new Promise(resolve=>setImmediate(resolve));
+  const incomplete=service.getPlayerState(), live=incomplete.songKey;
+  store.importFile({...incomplete,songKey:incomplete.localLyricsKey},filename);
+  service.refreshLyricsForCurrent(live);
+  const enriched={...signal,artist:'Ada Example',album:'Studio'};
+  service._onBridgeState(enriched);
+  const full=service.getPlayerState();
+  assert.equal(full.songKey,live);
+  assert.equal(full.localLyricsKey,makeSongKey(enriched));
+  assert.equal(full.positionMs,signal.positionMs);
+  assert.equal(store.has(incomplete.localLyricsKey),false);assert.equal(store.has(full.localLyricsKey),true);
+  // A new file chosen after late metadata also targets the canonical recording.
+  const actions=createLyricActions({store,player:()=>service,pick:async()=>filename,report:assert.fail});
+  assert.equal(await actions.choose(live),true);
+  service._onBridgeState({status:'idle'});
+  service._onBridgeState(enriched);await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(service.getLyricsState().source,'local');
+  assert.equal(service.getPlayerState().songKey,makeSongKey(enriched));
+  const concert={...enriched,album:'Concert',durationMs:41000};
+  service._onBridgeState(concert);await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(service.getPlayerState().songKey,makeSongKey(concert));
+  assert.equal(service.getLyricsState().source,'auto');
+  assert.equal(store.has(full.localLyricsKey),true);
+});
+
+test('refining incomplete metadata never overwrites a previously selected album copy',t=>{
+  const {store,filename}=fixture(t);
+  const plain={...first,songKey:'orange|demo|'}, album={...first,songKey:'orange|demo|studio'};
+  store.importFile(plain,filename);
+  fs.writeFileSync(filename,'[00:00.00]Already chosen for this studio recording.');
+  store.importFile(album,filename);
+  assert.equal(store.refine(plain.songKey,album.songKey),true);
+  assert.equal(store.load(album).lines[0].text,'Already chosen for this studio recording.');
+});
+
+test('new recording with a different cover hash never inherits the previous artwork while waiting for bytes', t=>{
+  const {dir}=fixture(t);const service=new PlayerService({cacheDir:path.join(dir,'cache')});
+  t.after(()=>service.stop());service._loadLyricsAndArt=()=>{};service.iniReader.read=()=>null;
+  service._onBridgeState({title:'Fold',artist:'Ada',album:'Studio',status:'paused',coverHash:'studio',coverBase64:Buffer.from('fixture A').toString('base64')});
+  assert.equal(service.getPlayerState().hasCover,true);
+  service._onBridgeState({title:'Fold',artist:'Ada',album:'Concert',status:'paused',coverHash:'new-concert'});
+  assert.equal(service.getPlayerState().hasCover,false);
 });

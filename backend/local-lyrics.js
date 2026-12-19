@@ -96,6 +96,19 @@ class LocalLyricsStore {
     }
   }
 
+  // Only promote after the media bridge confirms a missing field on the
+  // *same active song*. Never guess across different known albums. A copy
+  // already picked for the fully identified recording wins and is not overwritten.
+  refine(previousKey, nextKey) {
+    if (!previousKey || !nextKey || previousKey === nextKey) return false;
+    if (this.has(nextKey)) return true;
+    if (!this.has(previousKey)) return false;
+    const from = this._path(previousKey), to = this._path(nextKey);
+    fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
+    fs.unlinkSync(from);
+    return true;
+  }
+
   remove(key) { fs.rmSync(this._path(key), { force: true }); }
 }
 
@@ -112,7 +125,7 @@ function createLyricActions({store, player, pick, report}) {
       if (!filename) return false;
       const track = current();
       if (track.songKey !== key) throw new Error('歌曲已经切换，歌词没有导入。请在对应歌曲中重试。');
-      store.importFile(track, filename);
+      store.importFile({ ...track, songKey: track.localLyricsKey || key }, filename);
       return player().refreshLyricsForCurrent(key);
     } catch (err) {
       // System exceptions include file paths; keep the dialog actionable and
@@ -124,7 +137,7 @@ function createLyricActions({store, player, pick, report}) {
   async function restore(key) {
     if (!key || current().songKey !== key) return false;
     try {
-      store.remove(key);
+      store.remove(current().localLyricsKey || key);
       return player().refreshLyricsForCurrent(key);
     } catch {
       await report('无法移除本机歌词副本，请检查本机写入权限。');

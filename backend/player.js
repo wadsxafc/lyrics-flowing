@@ -90,6 +90,10 @@ function isLikelySameTrack(previous, next) {
   const previousTitle = normalizeKeyPart(previous.title);
   const nextTitle = normalizeKeyPart(next.title);
   if (!previousTitle || !nextTitle || previousTitle !== nextTitle) return false;
+  // Same title and performer can name two distinct recordings. An empty
+  // album can be filled later; two explicitly different albums are not a refinement.
+  const oldAlbum = normalizeKeyPart(previous.album), newAlbum = normalizeKeyPart(next.album);
+  if (oldAlbum && newAlbum && oldAlbum !== newAlbum) return false;
   const previousArtist = normalizeKeyPart(previous.artist);
   const nextArtist = normalizeKeyPart(next.artist);
   if (!previousArtist || !nextArtist || previousArtist === nextArtist) return true;
@@ -594,6 +598,9 @@ class PlayerService extends EventEmitter {
     }
     return {
       songKey: this.track ? this.track.songKey : '',
+      // Keep the live songKey stable for animation and playback timing; local
+      // storage can use metadata that arrived after the first media-session poll.
+      localLyricsKey: this.track ? makeSongKey(this.track) : '',
       title: this.track ? this.track.title : '',
       artist: this.track ? this.track.artist : '',
       album: this.track ? this.track.album : '',
@@ -913,8 +920,19 @@ class PlayerService extends EventEmitter {
       // Metadata can be filled in slightly after the first title appears,
       // and the featured-artist string can be corrected shortly after that.
       // Both are the same song, so keep the existing local clock.
+      const previousLocalKey = makeSongKey(this.track);
       if (artist && !this.track.artist) this.track.artist = artist;
       if (album && !this.track.album) this.track.album = album;
+      const refinedLocalKey = makeSongKey(this.track);
+      if (previousLocalKey !== refinedLocalKey && this.options.localLyrics?.refine) {
+        try {
+          if (this.options.localLyrics.refine(previousLocalKey, refinedLocalKey)) {
+            this._loadLyricsAndArt(this.track);
+          }
+        } catch {
+          this.log('[player] could not promote local lyric metadata; previous copy preserved');
+        }
+      }
       if (msg.coverBase64 || msg.coverHash) this._applyBridgeCover(msg, receivedAt);
       if (this.timelineReliable) {
         if (msg.durationMs > 0) {
@@ -969,7 +987,7 @@ class PlayerService extends EventEmitter {
     // don't show the previous album's cover for a new song with no artwork.
     if (msg.coverBase64) {
       this._applyBridgeCover(msg, receivedAt);
-    } else if (!msg.coverHash) {
+    } else if (!msg.coverHash || msg.coverHash !== this.smctCoverHash) {
       this._clearCover();
     }
 
@@ -1123,7 +1141,7 @@ class PlayerService extends EventEmitter {
       let local;
       try {
         local = this.options.localLyrics.load({
-          ...track, durationMs: this.actualDurationMs || this.clock.durationMs || 0,
+          ...track, songKey: makeSongKey(track), durationMs: this.actualDurationMs || this.clock.durationMs || 0,
         });
       } catch {
         // A copy damaged on disk must not break the standard fallback.

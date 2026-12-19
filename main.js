@@ -231,10 +231,12 @@ function rememberServiceCover() {
   persistLastCover(current);
 }
 
-function effectiveCover() {
+function effectiveCover(songKey) {
   const current = coverFromService();
   if (current) return current;
-  if (lastCover && lastCover.buffer && lastCover.buffer.length) {
+  // Idle can retain the previous sleeve. An active song without art must not
+  // masquerade as the preceding album.
+  if (!songKey && lastCover && lastCover.buffer && lastCover.buffer.length) {
     return {
       buffer: lastCover.buffer,
       mime: lastCover.mime || 'image/jpeg',
@@ -562,7 +564,7 @@ function createService() {
   }
 
   service.on('player', (state) => {
-    const changed = lastStateForBootstrap?.songKey !== state.songKey;
+    const changed = lastStateForBootstrap?.songKey !== state.songKey || lastStateForBootstrap?.localLyricsKey !== state.localLyricsKey;
     lastStateForBootstrap = state;
     if (changed) refreshTrayMenu();
     rememberServiceCover();
@@ -587,7 +589,7 @@ function coverFromService() {
 
 function enrichPlayerState(state, forceCover) {
   const out = { ...state };
-  const cover = effectiveCover();
+  const cover = effectiveCover(state.songKey);
   const version = cover && cover.version ? cover.version : '';
   out.hasCover = !!cover;
   out.coverVersion = version;
@@ -886,7 +888,8 @@ function quitApp() {
 // Tray
 // ---------------------------------------------------------------------------
 function buildTrayMenu() {
-  const songKey = service?.getPlayerState().songKey || '';
+  const track = service?.getPlayerState();
+  const songKey = track?.songKey || '';
   const visible = !!mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized();
   return Menu.buildFromTemplate([
     { label: '显示浮词', click: () => showWindow() },
@@ -943,8 +946,8 @@ function buildTrayMenu() {
       label: '本曲歌词',
       enabled: !!songKey,
       submenu: [
-        { label: '使用本地 LRC…', click: () => lyricActions.choose(songKey) },
-        { label: '恢复自动匹配', enabled: !!localLyrics?.has(songKey), click: () => lyricActions.restore(songKey) },
+        { label: '使用本地 LRC…', click: () => lyricActions.choose(songKey).finally(refreshTrayMenu) },
+        { label: '恢复自动匹配', enabled: !!localLyrics?.has(track?.localLyricsKey || songKey), click: () => lyricActions.restore(songKey).finally(refreshTrayMenu) },
       ],
     },
     { label: '退出浮词', click: () => quitApp() },
