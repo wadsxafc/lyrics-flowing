@@ -59,7 +59,6 @@ def main():
         if local_preview:
             guide += '''本次构建仅供私下验证，源码提交没有推送到 GitHub。
 歌词始终偏早或偏晚时：右键 → 本曲歌词 → 对齐时间。提前或延后只移动词，不影响声音和进度。
-需要弄清自动歌词、缓存、纯音乐占位和时钟分别什么情况时，用同一菜单中的“复制对齐诊断”；剪贴板不会写入歌名或歌词。
 '''
         guide=f"版本：{manifest['version']} / {sha[:12]}\n"+guide
         out.writestr(PREFIX+'Read-me.txt',guide.replace('\n','\r\n').encode('utf-8-sig'))

@@ -71,44 +71,9 @@ class SongAlignmentStore {
 }
 
 function alignmentLabel(advanceMs) {
-  if (!advanceMs) return '当前：不偏移';
+  if (!advanceMs) return '对齐时间';
   const seconds = (Math.abs(advanceMs) / 1000).toFixed(1);
-  return '当前：' + (advanceMs > 0 ? '提前 ' : '延后 ') + seconds + ' 秒';
+  return '对齐时间 · ' + (advanceMs > 0 ? '提前 ' : '延后 ') + seconds + ' 秒';
 }
 
-// Only explicit enums enter clipboard text; don't serialize a player object.
-function formatLyricDiagnostic(info = {}) {
-  const source = {
-    automatic:'自动匹配歌词',
-    local:'用户选择的本地 LRC',
-    none:'当前没有可用歌词',
-    demo:'离线演示',
-  };
-  const cache = {
-    unused:'未用自动歌词缓存',
-    miss:'重新匹配',
-    hit:'使用缓存',
-    'notice-skipped':'已跳过缓存中的纯音乐占位',
-    'legacy-skipped':'已跳过旧缓存，重新匹配',
-  };
-  const clock = {
-    smtc:'Windows 系统进度',
-    ocr:'酷狗窗口整秒读数',
-    estimate:'本机估算',
-  };
-  const label = (entries, key, fallback) => Object.hasOwn(entries, key) ? entries[key] : fallback;
-  let sourceLabel = label(source, info.source, '未知');
-  if (info.source === 'automatic') {
-    if (info.lookupMode === 'hash') sourceLabel += '（使用搜索到的候选标识）';
-    if (info.lookupMode === 'metadata') sourceLabel += '（按歌名和歌手）';
-  }
-  return [
-    '浮词对齐诊断',
-    '歌词来源：' + sourceLabel,
-    '歌词缓存：' + label(cache, info.cache, '未知'),
-    '纯音乐占位：' + (info.noticeRejected === true ? '已拒绝' : '本次未识别到'),
-    '播放时钟：' + label(clock, info.clockSource, '未知'),
-  ].join('\n');
-}
-
-module.exports = { SongAlignmentStore, STEP_MS, LIMIT_MS, alignmentLabel, formatLyricDiagnostic };
+module.exports = { SongAlignmentStore, STEP_MS, LIMIT_MS, alignmentLabel };

@@ -2,7 +2,7 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'), path=require('node:path'), os=require('node:os');
-const { SongAlignmentStore, alignmentLabel, formatLyricDiagnostic }=require('../backend/lyric-alignment');
+const { SongAlignmentStore, alignmentLabel }=require('../backend/lyric-alignment');
 
 function store(t) {
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'floating-alignment-'));
@@ -32,21 +32,10 @@ test('late metadata promotes only the same recording, and an explicit reset wins
   assert.equal(alignment.refine('track||','track|ada|studio'),false);
   assert.equal(alignment.get('track|ada|studio'),0);
   assert.equal(alignment.get('track|ada|concert'),0);
-  assert.equal(alignmentLabel(-300),'当前：延后 0.3 秒');
-  assert.equal(alignmentLabel(100),'当前：提前 0.1 秒');
+  assert.equal(alignmentLabel(-300),'对齐时间 · 延后 0.3 秒');
+  assert.equal(alignmentLabel(100),'对齐时间 · 提前 0.1 秒');
 });
-test('clipboard diagnostics include only allowed enum labels and no song, ID, token, path or words',()=>{
-  const result=formatLyricDiagnostic({source:'automatic',cache:'notice-skipped',lookupMode:'metadata',
-    clockSource:'ocr',noticeRejected:true,title:'TRACK_SECRET',token:'TOKEN_SECRET',path:'PRIVATE_PATH',
-    lyrics:'RAW_WORDS',hash:'FILE_HASH'});
-  assert.equal(result.split('\n').length,5);
-  assert.match(result,/按歌名和歌手/);
-  assert.match(result,/跳过缓存中的纯音乐占位/);
-  assert.match(result,/纯音乐占位：已拒绝/);
-  assert.match(result,/酷狗窗口整秒读数/);
-  assert.doesNotMatch(result,/SECRET|PRIVATE_PATH|RAW_WORDS|FILE_HASH/);
-  assert.doesNotMatch(formatLyricDiagnostic({clockSource:'EXTRA_STRING',source:'foo'}),/EXTRA_STRING|foo/);
-});
+
 
 test('restoring zero on a refined recording cannot revive its discarded incomplete alias after restart',t=>{
   const {directory, alignment}=store(t);

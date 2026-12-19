@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, screen, nativeTheme, dialog, clipboard } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, screen, nativeTheme, dialog } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -9,7 +9,7 @@ const { EventEmitter } = require('node:events');
 const { LocalLyricsStore, createLyricActions } = require('./backend/local-lyrics');
 const { PlayerService } = require('./backend/player.js');
 const coverPositions = require('./backend/cover-positions.js');
-const { SongAlignmentStore, STEP_MS, LIMIT_MS, alignmentLabel, formatLyricDiagnostic } = require('./backend/lyric-alignment');
+const { SongAlignmentStore, STEP_MS, LIMIT_MS, alignmentLabel } = require('./backend/lyric-alignment');
 
 const APP_NAME = '浮词';
 const MIN_WINDOW_WIDTH = 560;
@@ -954,86 +954,45 @@ function adjustSongAlignment(openedFor, delta) {
   }
 }
 
-function copyLyricDiagnostic(openedFor) {
-  if (!currentMenuTrack(openedFor)) return;
-  const info = service.getLyricDiagnostic?.() || {source:'demo', cache:'unused', clockSource:'estimate'};
-  clipboard.writeText(formatLyricDiagnostic(info));
-}
-
 function buildTrayMenu() {
   const track = service?.getPlayerState();
   const songKey = track?.songKey || '';
   const advance = songAlignment?.get(songAlignmentKey(track)) || 0;
   const visible = !!mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized();
+  const visibilityAction = visible ? {label:'隐藏到托盘', click:hideWindow} : {label:'显示浮词', click:showWindow};
   return Menu.buildFromTemplate([
-    { label: '显示浮词', click: () => showWindow() },
-    { label: '隐藏到托盘', enabled: visible, click: () => hideWindow() },
-    { type: 'separator' },
+    ...(tray ? [visibilityAction, {type:'separator'}] : []),
+    { label:'窗口置顶', type:'checkbox', checked:!!windowState.alwaysOnTop,
+      click:(item) => setAlwaysOnTop(item.checked) },
     {
-      label: '窗口总在最前',
-      type: 'checkbox',
-      checked: !!windowState.alwaysOnTop,
-      click: (item) => setAlwaysOnTop(item.checked),
-    },
-    {
-      label: '专辑封面背景',
-      submenu: [
-        {
-          label: '清晰 · 看见专辑封面',
-          type: 'radio',
-          checked: windowState.backdrop === 'sharp',
-          click: () => setBackdrop('sharp'),
-        },
-        {
-          label: '柔和 · 推荐',
-          type: 'radio',
-          checked: windowState.backdrop === 'soft',
-          click: () => setBackdrop('soft'),
-        },
-        {
-          label: '朦胧 · 歌词更醒目',
-          type: 'radio',
-          checked: windowState.backdrop === 'hazy',
-          click: () => setBackdrop('hazy'),
-        },
-      ],
+      label: '封面清晰度',
+      submenu: [['清晰','sharp'],['柔和','soft'],['朦胧','hazy']].map(([label, level]) => ({
+        label, type:'radio', checked:windowState.backdrop === level, click:() => setBackdrop(level),
+      })),
     },
     {
       label: '歌词布局',
-      submenu: [
-        {
-          label: '集中 · 在中央',
-          type: 'radio',
-          checked: windowState.lyricLayout === 'center',
-          click: () => setLyricLayout('center'),
-        },
-        {
-          label: '四周 · 绕开中心',
-          type: 'radio',
-          checked: windowState.lyricLayout === 'edge',
-          click: () => setLyricLayout('edge'),
-        },
-      ],
+      submenu: [['集中','center'],['四周','edge']].map(([label, layout]) => ({
+        label, type:'radio', checked:windowState.lyricLayout === layout, click:() => setLyricLayout(layout),
+      })),
     },
-    { type: 'separator' },
-    {
+    ...(songKey ? [{ type:'separator' }, {
       label: '本曲歌词',
-      enabled: !!songKey,
       submenu: [
         { label: '使用本地 LRC…', click: () => lyricActions.choose(songKey).finally(refreshTrayMenu) },
-        { label: '恢复自动匹配', enabled: !!localLyrics?.has(track?.localLyricsKey || songKey), click: () => lyricActions.restore(songKey).finally(refreshTrayMenu) },
+        ...(localLyrics?.has(track.localLyricsKey || songKey)
+          ? [{ label:'恢复自动匹配', click:() => lyricActions.restore(songKey).finally(refreshTrayMenu) }] : []),
         {
-          label:'对齐时间',
+          label:alignmentLabel(advance),
           submenu:[
-            {label:alignmentLabel(advance), enabled:false},
             {label:'歌词提前 0.1 秒', enabled:advance < LIMIT_MS, click:()=>adjustSongAlignment(track, STEP_MS)},
             {label:'歌词延后 0.1 秒', enabled:advance > -LIMIT_MS, click:()=>adjustSongAlignment(track,-STEP_MS)},
-            {label:'恢复原时间', enabled:advance !== 0, click:()=>adjustSongAlignment(track, null)},
+            ...(advance !== 0 ? [{label:'恢复原时间', click:()=>adjustSongAlignment(track, null)}] : []),
           ],
         },
-        {label:'复制对齐诊断',click:()=>copyLyricDiagnostic(track)},
       ],
-    },
+    }] : []),
+    { type:'separator' },
     { label: '退出浮词', click: () => quitApp() },
   ]);
 }

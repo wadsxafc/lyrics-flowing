@@ -1,7 +1,6 @@
 'use strict';
-// Optional desktop integration, not part of dependency-free npm test.
-// Requires a graphical session, Electron and Playwright's Electron driver.
-// ELECTRON_PATH and PLAYWRIGHT_MODULE may point to separate test installations.
+// Native app window, renderer right-click, IPC and Electron MenuItems.
+// In headless Linux only the OS tray shell / blocking popups are doubled.
 const { _electron } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -10,117 +9,148 @@ const root = path.resolve(__dirname,'..');
 const executablePath = process.env.ELECTRON_PATH || require('electron');
 const sample=path.join(root,'assets','demo','long-line.lrc');
 const input=fs.readFileSync(sample);
-const original=JSON.parse(fs.readFileSync(path.join(root,'assets','demo','lyrics.json'),'utf8')).lines[0].text;
+const fixture=JSON.parse(fs.readFileSync(path.join(root,'assets','demo','lyrics.json'),'utf8')).lines;
+const original=fixture[0].text;
 const expected=require('../backend/lyrics').parseLrc(input.toString(),{durationMs:40000}).lines[1].text;
 const squash = text=>text.replace(/\s+/g,'');
+
 async function session(profile,state,callback, at=6500) {
-  const app=await _electron.launch({ executablePath, args:[root,'--demo','--demo-state='+state,
+  const headless=!!process.env.ELECTRON_HEADLESS;
+  const entry=headless ? path.join(root,'tools','fixtures','native-cover-demo.cjs') : root;
+  const app=await _electron.launch({executablePath,args:[entry,'--demo','--demo-state='+state,
     '--demo-at='+at,'--layout=edge','--size=920x560','--profile='+profile,
-    ...(process.env.ELECTRON_HEADLESS ? ['--ozone-platform=headless','--disable-gpu','--screenshot='+path.join(profile,'fixture.png'),'--screenshot-delay=120000'] : [])],timeout:30000 });
+    ...(headless ? ['--ozone-platform=headless','--disable-gpu'] : [])],timeout:30000});
   try {
     await app.evaluate(({Menu,dialog,clipboard})=>{
-      // Exercise the real contextmenu + IPC and built native MenuItems. Replace
-      // only OS-specific blocking popups; never show or inspect a real folder.
       Menu.prototype.popup=function(){globalThis.__fixtureMenu=this;};
-      clipboard.writeText=text=>{globalThis.__fixtureClipboard=text;};
+      globalThis.__fixtureClipboardWrites=0;
+      clipboard.writeText=()=>{globalThis.__fixtureClipboardWrites++;};
       dialog.showOpenDialog=async()=>({canceled:!globalThis.__fixtureFile,filePaths:globalThis.__fixtureFile?[globalThis.__fixtureFile]:[]});
       dialog.showMessageBox=async(...a)=>{globalThis.__fixtureMessage=a.at(-1).message;return {response:0};};
     });
-    const page=await app.firstWindow(); await page.waitForLoadState('domcontentloaded');
+    const page=await app.firstWindow();
+    const errors=[]; page.on('pageerror',e=>errors.push(e.message));
+    await page.waitForLoadState('domcontentloaded');
     await page.waitForFunction(()=>!!document.querySelector('#lyricsLayer .txt.base'));
-    const errors=[];page.on('pageerror',e=>errors.push(e.message));
+    async function readMenu(tray=false) {
+      return app.evaluate((_,tray)=>{
+        const menu=tray ? globalThis.__nativeTrayFixtureMenu : globalThis.__fixtureMenu;
+        const map=items=>(items||[]).filter(item=>item.type!=='separator').map(item=>({
+          label:item.label, checked:!!item.checked, children:map(item.submenu?.items),
+        }));
+        return menu ? map(menu.items) : null;
+      },tray);
+    }
     async function openMenu() {
       await app.evaluate(()=>{globalThis.__fixtureMenu=null;});
       await page.locator('#app').click({button:'right',position:{x:80,y:120}});
-      // Main-process IPC receives the true renderer contextmenu asynchronously.
-      let menu;
-      for (let i=0;i<100;i++) {
-        menu=await app.evaluate(()=>{
-          const m=globalThis.__fixtureMenu?.items.find(i=>i.label==='本曲歌词');
-          return m ? {enabled:m.enabled,restore:m.submenu.items[1].enabled} : null;
-        });
-        if(menu) return menu;
+      for(let i=0;i<100;i++){
+        const menu=await readMenu();
+        if(menu?.length) return menu;
         await new Promise(resolve=>setTimeout(resolve,20));
       }
       assert.fail('native context menu missing');
     }
-    async function action(index,filename) {
-      await app.evaluate(async (_,{index,filename})=>{
-        globalThis.__fixtureFile=filename; const item=globalThis.__fixtureMenu.items.find(i=>i.label==='本曲歌词').submenu.items[index];
-        if(!item.enabled) throw Error('disabled menu action');
+    async function action(parts,filename=null,tray=false) {
+      await app.evaluate(async (_,{parts,filename,tray})=>{
+        globalThis.__fixtureFile=filename;
+        let menu=tray ? globalThis.__nativeTrayFixtureMenu : globalThis.__fixtureMenu;
+        let item;
+        for (const part of parts) {
+          item=menu?.items.find(i=>i.label===part || String(i.label).startsWith(part+' · '));
+          menu=item?.submenu;
+        }
+        if(!item?.enabled) throw Error('menu path absent or disabled: '+parts.join(' > '));
         await item.click();
-      },{index,filename});
+      },{parts,filename,tray});
     }
     async function shows(line) {
       await page.waitForFunction(s=>Array.from(document.querySelectorAll('#lyricsLayer .txt.base'),n=>n.textContent).join('').replace(/\s+/g,'')===s,squash(line));
     }
-    await callback(page,openMenu,action,shows,app);
+    await callback({page,openMenu,readMenu,action,shows,app,headless});
     assert.deepEqual(errors,[]);
+    assert.equal(await app.evaluate(()=>globalThis.__fixtureClipboardWrites),0);
   } finally { await app.close(); }
 }
+const song=m=>m.find(i=>i.label==='本曲歌词');
+const rowLabels=items=>(items||[]).map(x=>x.label);
+const songLabels=m=>rowLabels(song(m)?.children);
+const appearance=['隐藏到托盘','窗口置顶','封面清晰度','歌词布局','本曲歌词','退出浮词'];
 
-test('desktop right-click → import → persist across restart → restore; disabled without a song', {timeout:110000},async t=>{
-  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'floating-desktop-')); t.after(()=>fs.rmSync(temp,{recursive:true,force:true}));
+test('right-click: compact actions still import, persist and restore a local LRC', {timeout:110000},async t=>{
+  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'fici-menu-native-'));
+  t.after(()=>fs.rmSync(temp,{recursive:true,force:true}));
   const out=process.env.SCREENSHOT_DIR;
   if (out) fs.mkdirSync(out,{recursive:true});
-  await session(temp,'paused',async(page,menu,action,shows)=>{
-    await shows(original);assert.deepEqual(await menu(),{enabled:true,restore:false});
-    await action(0,null);await shows(original); // cancelled native chooser changes nothing
-    await menu();await action(0,sample);await shows(expected);
+  await session(temp,'paused',async({page,openMenu,action,shows})=>{
+    await shows(original);
+    const menu=await openMenu();
+    assert.deepEqual(rowLabels(menu),appearance);
+    assert.deepEqual(songLabels(menu),['使用本地 LRC…','对齐时间']);
+    assert.doesNotMatch(JSON.stringify(menu),/诊断|剪贴板/);
+    await action(['本曲歌词','使用本地 LRC…']); await shows(original);
+    await openMenu(); await action(['本曲歌词','使用本地 LRC…'],sample); await shows(expected);
     assert.equal(await page.locator('#lyricsLayer .txt.base').count(),7);
     assert.equal(await page.locator('.token-float').first().evaluate(n=>getComputedStyle(n).filter),'none');
     assert.equal(await page.locator('.token-float').first().evaluate(n=>getComputedStyle(n).animationPlayState),'paused');
-    await page.waitForTimeout(1000);
     if(out)await page.screenshot({path:path.join(out,'desktop-local-lyrics.png')});
-    assert.deepEqual(await menu(),{enabled:true,restore:true});
+    assert.deepEqual(songLabels(await openMenu()),['使用本地 LRC…','恢复自动匹配','对齐时间']);
   });
-  await session(temp,'paused',async(page,menu,action,shows)=>{
-    await shows(expected);assert.deepEqual(await menu(),{enabled:true,restore:true});
-    await action(1,null);await shows(original);assert.deepEqual(await menu(),{enabled:true,restore:false});
+  await session(temp,'paused',async({openMenu,action,shows})=>{
+    await shows(expected);
+    assert.ok(songLabels(await openMenu()).includes('恢复自动匹配'));
+    await action(['本曲歌词','恢复自动匹配']); await shows(original);
+    assert.ok(!songLabels(await openMenu()).includes('恢复自动匹配'));
   });
-  await session(temp,'idle',async(page,menu)=>{assert.deepEqual(await menu(),{enabled:false,restore:false});});
+  await session(temp,'idle',async({openMenu})=>{ assert.ok(!song(await openMenu())); });
   assert.deepEqual(fs.readFileSync(sample),input);
 });
 
-
-test('real context menu shifts one song, keeps the audio clock, restores across restart, and copies four safe fields', {
-  timeout:80000,
-},async t=>{
-  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'floating-alignment-menu-'));
+test('right-click: per-song adjustment leaves audio position alone and survives a restart', {timeout:80000},async t=>{
+  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'fici-menu-native-'));
   t.after(()=>fs.rmSync(temp,{recursive:true,force:true}));
-  const fixture=JSON.parse(fs.readFileSync(path.join(root,'assets','demo','lyrics.json'),'utf8')).lines;
   const at=fixture[1].start-60;
-  const menuAdjust=async(app,index)=>app.evaluate(async (_,index)=>{
-    const song=globalThis.__fixtureMenu.items.find(i=>i.label==='本曲歌词');
-    const item=song.submenu.items.find(i=>i.label==='对齐时间').submenu.items[index];
-    assertUsable(item);
-    await item.click();
-    function assertUsable(item){if(!item?.enabled) throw Error('alignment item is disabled');}
-  },index);
-  await session(temp,'paused',async(page,menu,_action,shows,app)=>{
-    await shows(fixture[0].text);await menu();
-    assert.equal(await app.evaluate(()=>globalThis.__fixtureClipboard || ''),'');
-    await menuAdjust(app,1); // +100ms, display next line now
-    await shows(fixture[1].text);
-    const state=await page.evaluate(async()=> (await window.lyricWindow.getInitialState()).player);
-    assert.equal(state.positionMs,at);
-    assert.equal(state.lyricAdvanceMs,100);
-    await menu();
-    const copied=await app.evaluate(async()=>{
-      await globalThis.__fixtureMenu.items.find(i=>i.label==='本曲歌词').submenu.items.find(i=>i.label==='复制对齐诊断').click();
-      return globalThis.__fixtureClipboard;
-    });
-    assert.equal(copied.split('\n').length,5);
-    assert.match(copied,/歌词来源：离线演示/);
-    assert.doesNotMatch(copied,/夜航|浮词演示|[\/\\]floating-/);
-  },at);
-  await session(temp,'paused',async(page,menu,_action,shows,app)=>{
-    await shows(fixture[1].text);
-    await menu();
-    await menuAdjust(app,3); // reset keeps playback fixed
+  const settings=page=>page.evaluate(async()=> (await window.lyricWindow.getInitialState()).player);
+  await session(temp,'paused',async({page,openMenu,action,shows})=>{
     await shows(fixture[0].text);
-    const state=await page.evaluate(async()=> (await window.lyricWindow.getInitialState()).player);
-    assert.equal(state.positionMs,at);
-    assert.equal(state.lyricAdvanceMs,0);
+    const initial=song(await openMenu()).children.find(x=>x.label==='对齐时间');
+    assert.deepEqual(rowLabels(initial.children),['歌词提前 0.1 秒','歌词延后 0.1 秒']);
+    await action(['本曲歌词','对齐时间','歌词提前 0.1 秒']); await shows(fixture[1].text);
+    const state=await settings(page);
+    assert.equal(state.positionMs,at); assert.equal(state.lyricAdvanceMs,100);
+    const offset=song(await openMenu()).children.find(x=>x.label==='对齐时间 · 提前 0.1 秒');
+    assert.ok(rowLabels(offset.children).includes('恢复原时间'));
   },at);
+  await session(temp,'paused',async({page,openMenu,action,shows})=>{
+    await shows(fixture[1].text); await openMenu();
+    await action(['本曲歌词','对齐时间','恢复原时间']); await shows(fixture[0].text);
+    const state=await settings(page);
+    assert.equal(state.positionMs,at); assert.equal(state.lyricAdvanceMs,0);
+  },at);
+});
+
+test('window and tray agree on menu actions; hide, reveal, layout, cover and pin are still usable', {
+  timeout:45000,
+  skip:!process.env.ELECTRON_HEADLESS?'tray menu capture uses the isolated headless tray test shell':false,
+},async t=>{
+  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'fici-menu-native-'));
+  t.after(()=>fs.rmSync(temp,{recursive:true,force:true}));
+  await session(temp,'paused',async({page,openMenu,readMenu,action,app})=>{
+    const windowMenu=await openMenu();
+    const trayMenu=await readMenu(true);
+    assert.deepEqual(trayMenu,windowMenu);
+    assert.doesNotMatch(JSON.stringify(trayMenu),/诊断|剪贴板/);
+    await action(['隐藏到托盘'],null,true);
+    assert.equal(await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].isVisible()),false);
+    assert.deepEqual(rowLabels(await readMenu(true)),['显示浮词',...appearance.slice(1)]);
+    await action(['显示浮词'],null,true);
+    assert.equal(await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].isVisible()),true);
+    await action(['窗口置顶'],null,true);
+    assert.ok((await readMenu(true)).find(i=>i.label==='窗口置顶').checked);
+    await action(['封面清晰度','清晰'],null,true);
+    await page.waitForFunction(()=>document.body.dataset.backdrop==='sharp');
+    await action(['歌词布局','集中'],null,true);
+    await page.waitForFunction(()=>document.body.dataset.lyricLayout==='center');
+    assert.deepEqual(await openMenu(),await readMenu(true));
+  });
 });

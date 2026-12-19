@@ -11,8 +11,8 @@ const open = process.argv.find(x => x.startsWith('--profile='));
 const profile = open && path.resolve(open.slice('--profile='.length));
 if (!process.argv.includes('--demo') || !profile ||
     path.dirname(profile) !== path.resolve(os.tmpdir()) ||
-    !path.basename(profile).startsWith('fici-cover-native-')) {
-  throw Error('The cover demo requires its own temporary fixture profile.');
+    !/^(fici-cover-native-|fici-menu-native-)/.test(path.basename(profile))) {
+  throw Error('The native demo requires its own temporary fixture profile.');
 }
 const root = path.resolve(__dirname, '../..');
 app.setAppPath(root);
@@ -21,7 +21,7 @@ const main = path.join(root,'main.js');
 const originalLoad = Module._load;
 class DemoTray extends EventEmitter {
   setToolTip() {}
-  setContextMenu() {}
+  setContextMenu(menu) { globalThis.__nativeTrayFixtureMenu = menu; }
   displayBalloon() {}
   destroy() {}
 }

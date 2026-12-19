@@ -765,7 +765,6 @@ class PlayerService extends EventEmitter {
     };
 
     this.currentLyrics = null;
-    this.lyricDiagnostic = {cache:'unused', noticeRejected:false, lookupMode:''};
     this.currentSongInfo = null;
     this.actualDurationMs = 0;
     this.recordingRetryDone = false;
@@ -861,16 +860,6 @@ class PlayerService extends EventEmitter {
 
   getLyricsState() {
     return this.lyricsView;
-  }
-
-  getLyricDiagnostic() {
-    const {source, status} = this.lyricsView;
-    const clockSource = this.getPlayerState().clockSource;
-    return {
-      ...this.lyricDiagnostic,
-      source: status === 'ready' ? (source === 'local' ? 'local' : 'automatic') : 'none',
-      clockSource,
-    };
   }
 
   _emitPlayer(force = false) {
@@ -1334,7 +1323,6 @@ class PlayerService extends EventEmitter {
     this.smtcEverAligned = false;
     this.playbackChangedAt = receivedAt;
     this.currentSongInfo = null;
-    this.lyricDiagnostic = {cache:'unused', noticeRejected:false, lookupMode:''};
     this.actualDurationMs = 0;
     this.recordingRetryDone = false;
     this.missingTitleSince = 0;
@@ -1527,11 +1515,6 @@ class PlayerService extends EventEmitter {
     const token = ++this.fetchToken;
     this.abortController = new AbortController();
     const signal = this.abortController.signal;
-    const onNotice = () => {
-      if (this._isCurrent(track, token)) this.lyricDiagnostic.noticeRejected = true;
-    };
-    this.lyricDiagnostic.cache = 'unused';
-    this.lyricDiagnostic.lookupMode = '';
     if (this.options.localLyrics) {
       let local;
       try {
@@ -1550,13 +1533,8 @@ class PlayerService extends EventEmitter {
     }
     const force = !!(options && options.force);
     if (force) this.currentSongInfo = null;
-    let cacheNotice = false;
-    let oldCache = false;
-    const readCache = force ? null : this.cache.get(track,
-      () => { cacheNotice = true; onNotice(); }, () => { oldCache = true; });
+    const readCache = force ? null : this.cache.get(track);
     const cached = this._recordingConflict(readCache?.result?.matchedSong || readCache?.songInfo) ? null : readCache;
-    this.lyricDiagnostic.cache = cached ? 'hit' :
-      (cacheNotice ? 'notice-skipped' : (oldCache ? 'legacy-skipped' : 'miss'));
     if (cached) {
       this.log('[player] lyrics cache hit');
       this.currentSongInfo = cached.result.matchedSong || cached.songInfo || null;
@@ -1628,10 +1606,9 @@ class PlayerService extends EventEmitter {
           album: track.album || '',
           songInfo,
           signal,
-          onNotice,
         });
         if (!this._isCurrent(track, token)) return;
-        let result = lyricsApi.usableAutomaticLyrics(downloaded, onNotice);
+        let result = lyricsApi.usableAutomaticLyrics(downloaded);
         const selected = result?.matchedSong || songInfo || null;
         // SMTC can fill duration/artist while an earlier request is in flight.
         // Do not briefly show or save that result if we can now rule it out.
@@ -1704,7 +1681,6 @@ class PlayerService extends EventEmitter {
       );
     }
     this.currentLyrics = result;
-    this.lyricDiagnostic.lookupMode = result.lookupMode === 'hash' || result.lookupMode === 'metadata' ? result.lookupMode : '';
     this.log(`[player] lyrics ready: format=${result.format || '?'} lines=${result.lines ? result.lines.length : 0} wordTiming=${!!result.hasWordTiming}`);
     this._emitLyrics({
       songKey: track.songKey,
@@ -1798,7 +1774,6 @@ class PlayerService extends EventEmitter {
     this.missingTitleSince = 0;
     this.clock.reset(0, nowMs(), false);
     this.currentLyrics = null;
-    this.lyricDiagnostic = {cache:'unused', noticeRejected:false, lookupMode:''};
     this.currentSongInfo = null;
     this.actualDurationMs = 0;
     this.recordingRetryDone = false;
