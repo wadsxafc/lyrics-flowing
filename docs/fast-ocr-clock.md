@@ -16,3 +16,11 @@
 如要在 Linux 无头环境复跑 Electron 测试，先准备 Playwright（可用 `PLAYWRIGHT_MODULE` 指定）与仓库 Electron 二进制，再设 `ELECTRON_HEADLESS=1`；复查菜单测试可加 `ELECTRON_FIXTURE_LOCK=1`。可用 `FICI_VERIFY_FIXTURE_DELAY=0` 取消默认的 350ms 测试延迟，`FICI_FAST_REPORT` 记录事件 JSON。各轮验收只访问测试目录。
 
 双线程联调用 `FICI_SPLIT_WORKER=1 FICI_VERIFY_FIXTURE_DELAY=0`；加 `FICI_SPLIT_SCENARIO=rapid` 可在旧通用识别仍工作时注入第二次拖动。
+
+## 直接回报，不等下一次读取
+
+快读确认的跳变、自然跨秒的好证据和有效同帧复核，现在由 Python 子进程**主动通知**浮词，不必先写文件再等下一次轮询。只传短小的时间数字和会话序号，不传画面、窗口标题或原始 OCR 文本。发送者遇到缓慢管道不会拦住截图或 OCR；最多保留四个小包。快速二连拖、切歌、新系统时间优先和已有验证规则不变。
+
+短消息逐条检查字节长度、现有子进程的运行代号、顺序和截图代号。末尾只有半条不会被提交；过长数据丢到下一条，重复的文件结果不重放。对这次启动还未读到可信媒体身份的消息，主程序最多短暂保留一对，等身份吻合才采用。可选管道不可用或中断时，原来的 25 ms 状态文件检查接手；管道健康时，仅保留 250 ms 文件保险检查。SMTC 和普通 OCR 原周期不变。[Node.js 子进程的 stdio](https://nodejs.org/api/child_process.html#optionsstdio)；[Python Windows 二进制模式](https://docs.python.org/3/library/msvcrt.html#msvcrt.setmode)。
+
+在同一 Linux Electron 37.10.3，用真实 Python 子进程分别注入 20 次合成跳转，从快结果发布到歌词 DOM 更换：原文件路 P50/P95 **13/28 ms**，主动回报 **2/15 ms**。这是传递部分的对比，不是 Windows 实际采图或拖动总耗时；两个版本均在通用复核前更新20/20。另有一次故意不写快文件仍能跳，原生窗口测试通过了半条消息、真实管道关闭后用文件续上、子进程重新启动后用新会话继续，旧会话不会跳。生产 Windows 酷狗仍待实测。

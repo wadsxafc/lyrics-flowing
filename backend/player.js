@@ -34,9 +34,12 @@ const { EventEmitter } = require('node:events');
 const lyricsApi = require('./lyrics.js');
 const coverPositions = require('./cover-positions.js');
 const {fastTarget,continuousClock,phaseFrameClock,verifyTarget,sameFrame,VERIFY_MAX_AGE_MS} = require('./ocr-fast-reconcile');
+const {frameReader} = require('./ocr-push-frame');
 
 const TICK_MS = 250;
 const OCR_FAST_DELIVERY_MS = 25;
+const OCR_FILE_SAFETY_MS = 250;
+const PIPE_UNAVAILABLE = new Set(['EPERM','EACCES','EINVAL','ENOSYS','EMFILE','EPIPE']);
 const INI_POLL_MS = 100;
 const CHECKPOINT_SEEK_DEVIATION_MS = 12000;
 const CHECKPOINT_SEEK_CONFIRMATIONS = 2;
@@ -813,6 +816,10 @@ class PlayerService extends EventEmitter {
     this.uiStateFile = path.join(this.cacheDir, `ui-state-${process.pid}.json`);
     this.uiFastFile = path.join(this.cacheDir, `ui-fast-${process.pid}.json`);
     this.uiFastPollTimer = null;
+    this.uiPushHealthy = false;
+    this.uiPushUnavailable = options.ocrPush===false;
+    this.uiPushDetach = null;
+    this.uiEarlyPush = null;
     this.uiFastInFlight = false;
     this.uiFastStat = new Map();
     this.uiFastSeen = 0;
@@ -904,9 +911,7 @@ class PlayerService extends EventEmitter {
     if (this.started) return;
     this.started = true;
     this.ticker = setInterval(() => this._tick(), TICK_MS);
-    this.uiFastPollTimer = setInterval(() => {
-      if (this.started) return this._pollFastUi().catch(err=>this.log('[player] fast OCR:',err.message));
-    }, OCR_FAST_DELIVERY_MS);
+    this._setFastPoll(false);
     // KuGou.ini only gets new positions every ~30s, but watching it at 10Hz
     // makes seek checkpoints (and any future faster KuGou writer) take effect
     // immediately instead of waiting for the 250ms UI tick.
@@ -922,6 +927,8 @@ class PlayerService extends EventEmitter {
     this.ticker = null;
     if (this.uiFastPollTimer) clearInterval(this.uiFastPollTimer);
     this.uiFastPollTimer = null;
+    this.uiPushHealthy = false;
+    this.uiEarlyPush = null;
     this.uiRun = '';
     this.uiPendingFast = null;
     if (this.iniTimer) clearInterval(this.iniTimer);
@@ -1025,9 +1032,118 @@ class PlayerService extends EventEmitter {
     this.emit('lyrics', this.lyricsView);
   }
 
+  _setFastPoll(healthy) {
+    if (!this.started || (this.uiFastPollTimer && this.uiPushHealthy===healthy)) return;
+    if (this.uiFastPollTimer) clearInterval(this.uiFastPollTimer);
+    this.uiPushHealthy=healthy;
+    this.uiFastPollTimer=setInterval(()=>{
+      if (this.started) return this._pollFastUi().catch(err=>this.log('[player] fast OCR:',err.message));
+    },healthy?OCR_FILE_SAFETY_MS:OCR_FAST_DELIVERY_MS);
+  }
+
+  _detachOcrPush() {
+    const detach=this.uiPushDetach;
+    this.uiPushDetach=null;
+    this.uiEarlyPush=null;
+    if (detach) detach();
+  }
+
+  _acceptOcrPush(sample,verifier,now) {
+    const activeEpoch=this.smct?.uiEpoch || 0;
+    const plausible=p=>p && p.uiRun===this.uiRun && p.uiEpoch>=activeEpoch;
+    if (!plausible(sample) && !plausible(verifier)) return;
+    if (this.bridgeReady && activeEpoch && (!sample || sample.uiEpoch<=activeEpoch) &&
+        (!verifier || verifier.uiEpoch<=activeEpoch)) {
+      this._receiveFastStages(sample,verifier,now);
+      return;
+    }
+    // A restarted bridge can already push while its new Window media identity
+    // has not reached the ordinary 250ms SMTC read. Hold at most one current
+    // pair briefly; no push can establish an unrelated media session by itself.
+    const old=this.uiEarlyPush?.until>=now && this.uiEarlyPush.run===this.uiRun ? this.uiEarlyPush : null;
+    const newer=(a,b)=>!plausible(a)?b:(!plausible(b)||a.uiEpoch>b.uiEpoch||
+      (a.uiEpoch===b.uiEpoch && a.generation>=b.generation)?a:b);
+    this.uiEarlyPush={run:this.uiRun,until:old?.until??(now+420),
+      sample:newer(sample,old?.sample),verifier:newer(verifier,old?.verifier)};
+  }
+
+  _drainEarlyOcrPush(now=nowMs()) {
+    const p=this.uiEarlyPush;
+    if (!p || !this.bridgeReady || !this.smct?.uiEpoch) return;
+    if (p.until<now || p.run!==this.uiRun) {
+      this.uiEarlyPush=null;
+      return;
+    }
+    const epoch=this.smct.uiEpoch;
+    const sample=p.sample?.uiEpoch===epoch?p.sample:null;
+    const verifier=p.verifier?.uiEpoch===epoch?p.verifier:null;
+    if (sample || verifier) this._receiveFastStages(sample,verifier,now);
+    if ((p.sample?.uiEpoch||0)<=epoch) p.sample=null;
+    if ((p.verifier?.uiEpoch||0)<=epoch) p.verifier=null;
+    if (!p.sample && !p.verifier) this.uiEarlyPush=null;
+  }
+
+  _attachOcrPush(child,run) {
+    const stream=child.stdout;
+    if (!stream) return;
+    let sequence=0, hello=false, flush=null, down=false, fast=null, verify=null;
+    const current=()=>!down && this.started && this.bridge===child && this.uiRun===run;
+    const reader=frameReader(message=>{
+      if (!current() || message.run!==run || message.seq<=sequence) return;
+      if (message.type==='hello') {
+        if (hello || message.seq!==1) return;
+        hello=true;
+        sequence=1;
+        this._setFastPoll(true);
+        return;
+      }
+      if (!hello) return;
+      sequence=message.seq;
+      this._setFastPoll(true);
+      const p=message.sample;
+      if (p.stage==='verify') {
+        if (!verify || verify.generation<p.generation) verify=p;
+      } else if (!fast || (fast.stage===p.stage && fast.generation<p.generation) ||
+                 (p.stage==='fast' && fast.stage!=='fast')) fast=p;
+      if (!flush) flush=setImmediate(()=>{
+        flush=null;
+        const x=fast,y=verify;
+        fast=verify=null;
+        // Multiple complete lines available to this event-loop turn get the
+        // same coalescing rule as the file pair. No I/O between packet and UI.
+        if (current()) this._acceptOcrPush(x,y,nowMs());
+      });
+    },()=>{
+      if (current()) this._setFastPoll(false);
+    });
+    const data=bytes=>reader.write(bytes);
+    const dead=()=>{
+      if (!current()) return;
+      reader.close();
+      this._setFastPoll(false);
+    };
+    stream.on('data',data);
+    stream.on('error',dead);
+    stream.on('end',dead);
+    stream.on('close',dead);
+    this.uiPushDetach=()=>{
+      down=true;
+      reader.close();
+      if (flush) clearImmediate(flush);
+      flush=null;
+      fast=verify=null;
+      stream.removeListener('data',data);
+      stream.removeListener('end',dead);
+      stream.removeListener('close',dead);
+      // Keep the installed error handler until the child stream is closed, so
+      // a queued terminal pipe error during app shutdown is harmless.
+    };
+  }
+
   _spawnBridge() {
     if (!this.started || this.bridge) return;
     this._killBridge();
+    this._setFastPoll(false);
     try {
       fs.mkdirSync(this.cacheDir, { recursive: true });
       fs.rmSync(this.stateFile, { force: true });
@@ -1048,6 +1164,7 @@ class PlayerService extends EventEmitter {
     this.uiPendingFast = null;
     this.uiLastFast = null;
     this.uiVerifier = null;
+    const usePush=!this.uiPushUnavailable;
     const args = [
       '-u',
       this.bridgePath,
@@ -1065,6 +1182,7 @@ class PlayerService extends EventEmitter {
       this.uiRun,
       '--ui-interval',
       '0.8',
+      ...(usePush?['--ui-push']:[]),
     ];
     this.log(`[player] bridge spawn: ${this.pythonPath} ${args.join(' ')}`);
     let child;
@@ -1076,10 +1194,9 @@ class PlayerService extends EventEmitter {
       child = spawn(this.pythonPath, args, {
         cwd: path.dirname(this.bridgePath),
         windowsHide: true,
-        // KuGou's bridge is file-based because some sandboxed environments
-        // forbid named pipes. The Python process writes the newest complete
-        // state atomically; the Electron side polls it.
-        stdio: ['ignore', 'ignore', errFd],
+        // Media and normal OCR stay file-based. Only small timing evidence
+        // travels over this optional child stream; some hosts forbid pipes.
+        stdio: ['ignore', usePush?'pipe':'ignore', errFd],
         env: {
           ...process.env,
           PYTHONIOENCODING: 'utf-8',
@@ -1088,6 +1205,7 @@ class PlayerService extends EventEmitter {
         },
       });
     } catch (err) {
+      if (usePush && PIPE_UNAVAILABLE.has(err?.code)) this.uiPushUnavailable=true;
       this._handleBridgeFailure(err);
       return;
     } finally {
@@ -1098,14 +1216,22 @@ class PlayerService extends EventEmitter {
     this.bridge = child;
     this.bridgeReady = false;
     this.bridgeError = '';
+    if (usePush) this._attachOcrPush(child,this.uiRun);
 
     child.on('error', (err) => {
+      if (this.bridge!==child) return;
+      this._detachOcrPush();
+      this.bridge=null; // failed spawn may never emit 'exit'
+      this._setFastPoll(false);
+      if (usePush && PIPE_UNAVAILABLE.has(err?.code)) this.uiPushUnavailable=true;
       this.log('[player] bridge spawn failed:', err.message);
       this._handleBridgeFailure(err);
     });
     child.on('exit', (code, signal) => {
       if (this.bridge === child) {
+        this._detachOcrPush();
         this.bridge = null;
+        this._setFastPoll(false);
         this.bridgeReady = false;
         this.bridgeError = '酷狗播放信息连接已中断';
         this._emitPlayer();
@@ -1523,6 +1649,7 @@ class PlayerService extends EventEmitter {
   _killBridge() {
     const child = this.bridge;
     this.bridge = null;
+    this._detachOcrPush();
     if (!child) return;
     try {
       child.removeAllListeners();
@@ -1605,6 +1732,7 @@ class PlayerService extends EventEmitter {
     }
 
     this._tryApplyIni();
+    this._drainEarlyOcrPush();
     this._emitPlayer();
     this._maybeRecheckRecording();
   }

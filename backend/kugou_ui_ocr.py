@@ -731,7 +731,7 @@ async def _ui_reader_loop(state_file, interval, verify_file="", bridge_run="", g
 
 
 def start_ui_reader_thread(state_file, interval=0.8, verify_file="", bridge_run="", get_context=None,
-                           *, fast_file="", stop_event=None):
+                           *, fast_file="", stop_event=None, notify=None):
     # The bridge keeps running if Windows OCR is not available.
     def target():
         try:
@@ -739,7 +739,7 @@ def start_ui_reader_thread(state_file, interval=0.8, verify_file="", bridge_run=
                 from kugou_fast_pipeline import run
 
                 run(sys.modules[__name__], state_file, fast_file, verify_file, bridge_run,
-                    interval, get_context, stop_event or threading.Event())
+                    interval, get_context, stop_event or threading.Event(), notify)
             else:
                 asyncio.run(_ui_reader_loop(state_file, interval, verify_file, bridge_run, get_context, stop=stop_event))
         except Exception:
