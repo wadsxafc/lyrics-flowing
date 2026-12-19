@@ -22,6 +22,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Node regression failed.' }
           python -m unittest discover -s tests -p test_publish_verified_release.py
           if ($LASTEXITCODE -ne 0) { throw 'Release gate regression failed.' }
+          python -B tools/qa-ocr-push-python.py
+          if ($LASTEXITCODE -ne 0) { throw 'Python private pipe backpressure regression failed.' }
       - name: Build the checked source and native fixtures
         run: tools/setup/build_validation.ps1
       - name: Upgrade a real 1.0.13 installation without removing user files

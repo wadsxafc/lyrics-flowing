@@ -313,7 +313,7 @@ public static class QAFloatingLyricsDirectory {
     Verify-Installed $root $reference.files
     # The demo deliberately disables updates. Independently prove the installed artifact includes
     # the code and that it recognizes its real NSIS receipt, source stamp and location as managed.
-    # Stock Electron-as-Node runs this offline isolated probe, never an update or another program.
+    # Stock Electron-as-Node reads the receipt and starts only its own embedded Python on a synthetic pipe fixture.
     $probe = Join-Path ([IO.Path]::GetTempPath()) ('floating-update-identity-' + [guid]::NewGuid().ToString('N') + '.cjs')
     @'
 const path=require('node:path');
@@ -322,12 +322,55 @@ const {readIdentity}=require(path.join(root,'update-menu.js'));
 const {managedInstall}=require(path.join(root,'verified-update.js'));
 const id=readIdentity(process.execPath);
 const eligible=exe=>managedInstall(process.platform,process.arch,true,exe,process.env.LOCALAPPDATA,id.commit,id.expected,id.marker);
-if (!eligible(process.execPath) || eligible(path.join(process.env.TEMP,'portable','FloatingLyrics.exe'))) process.exitCode=11;
+if (!eligible(process.execPath) || eligible(path.join(process.env.TEMP,'portable','FloatingLyrics.exe'))) process.exit(11);
+// Exercise the packaged binaries and native Windows stdin/stdout mode, not just
+// Python on PATH or a stubbed event feed. These clock values are synthetic.
+const {spawn}=require('node:child_process');
+const {frameReader}=require(path.join(root,'ocr-push-frame.js'));
+const python=path.join(root,'..','runtime','python','python.exe');
+const wireRun='ab100000-0000-0000-0000-000000000001';
+const pythonProgram=[
+  'import os, sys, threading',
+  'sys.path.insert(0, sys.argv[1])',
+  'from ocr_pipe_push import OcrPipePush',
+  'delivered = threading.Event()',
+  'line_count = 0',
+  'def forward(fd, data):',
+  '    global line_count',
+  '    n = os.write(fd, data)',
+  '    line_count += bytes(data[:n]).count(bytes([10]))',
+  '    if line_count == 2: delivered.set()',
+  '    return n',
+  'sender = OcrPipePush(sys.argv[2], sys.stdout.fileno(), forward)',
+  'try:',
+  '    assert sender.offer(dict(ok=True,stage="fast",uiEpoch=1,uiSurface=1,generation=1,observedAt=10000,',
+  '         captureStartAt=9998,captureEndAt=10002,positionMs=61000,durationMs=180000,recognizer="digits-roi"))',
+  '    assert delivered.wait(5), "native pipe did not deliver both frames"',
+  'finally:',
+  '    sender.close()',
+  '    sender.thread.join(1)',
+].join('\n');
+const child=spawn(python,['-B','-u','-c',pythonProgram,root,wireRun],
+                  {shell:false,windowsHide:true,stdio:['ignore','pipe','pipe']});
+const frames=[];
+let bad=false;
+const reader=frameReader(f=>frames.push(f),()=>{bad=true;});
+const timer=setTimeout(()=>{process.exitCode=12;try{child.kill();}catch{}},12000);
+child.stdout.on('data',bytes=>reader.write(bytes));
+child.stderr.on('data',bytes=>process.stderr.write(bytes));
+child.once('error',err=>{clearTimeout(timer);console.error(err.message);process.exitCode=12;});
+child.once('close',code=>{
+  clearTimeout(timer);
+  reader.close();
+  if(code!==0||bad||frames.length!==2||frames[0].type!=='hello'||frames[0].run!==wireRun||
+     frames[1].run!==wireRun||frames[1].type!=='evidence'||frames[1].sample.positionMs!==61000||
+     frames[1].sample.generation!==1) process.exitCode=12;
+});
 '@ | Set-Content -LiteralPath $probe -Encoding utf8NoBOM
     $savedAsNode = [Environment]::GetEnvironmentVariable('ELECTRON_RUN_AS_NODE','Process')
     try {
         $env:ELECTRON_RUN_AS_NODE = '1'
-        Require ((Invoke-Native $engine ('"' + $probe + '"') 45) -eq 0) 'Shipped updater code could not recognize its actual installed Unicode receipt/path or mistook a portable path.'
+        Require ((Invoke-Native $engine ('"' + $probe + '"') 45) -eq 0) 'Installed engine failed its native updater-identity or actual packaged Python stdout/clock parser probe.'
     } finally {
         [Environment]::SetEnvironmentVariable('ELECTRON_RUN_AS_NODE',$savedAsNode,'Process')
         [IO.File]::Delete($probe)
@@ -336,6 +379,7 @@ if (!eligible(process.execPath) || eligible(path.join(process.env.TEMP,'portable
     $survivors = @(Get-ChildItem -LiteralPath $programs -Filter $leaf -Recurse -Force -File | Where-Object { (Get-FileHash -LiteralPath $_.FullName).Hash -eq $unknownHash })
     Require ($survivors.Count -gt 0) 'Neither the active installation nor its retained sibling backup contains the unknown user file.'
     "PASS: $FromVersion directly upgraded to $ToVersion; registration, installed payload, unknown files, window/crop/LRC/offset all verified."
+    'PASS: native installed Electron recognized its updater receipt and parsed real stdout timing from its bundled Windows Python.'
     $log = Join-Path $appProfile 'logs\main.log'
     $priorLog = if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Raw } else { '' }
     $previousRunAsNode = [Environment]::GetEnvironmentVariable('ELECTRON_RUN_AS_NODE', 'Process')
@@ -384,12 +428,14 @@ if ($StandardUserWorker) {
     Require ($tokenName -match '^ficiqa[0-9a-f]{8}$') 'Worker mode is restricted to the disposable CI user.'
     $testResult = Join-Path $ResultDirectory 'native-setup-result.txt'
     try {
-        $lines = @(Run-StandardUserChecks)
-        $lines | Set-Content -LiteralPath $testResult -Encoding utf8
+        [IO.File]::WriteAllText($testResult,'',[Text.UTF8Encoding]::new($false))
+        Run-StandardUserChecks | ForEach-Object {
+            [IO.File]::AppendAllText($testResult,([string]$_ + [Environment]::NewLine),[Text.UTF8Encoding]::new($false))
+        }
         exit 0
     }
     catch {
-        ('FAIL: ' + $_.Exception.Message) | Set-Content -LiteralPath $testResult -Encoding utf8
+        [IO.File]::AppendAllText($testResult,('FAIL: ' + $_.Exception.Message + [Environment]::NewLine),[Text.UTF8Encoding]::new($false))
         exit 1
     }
 }
