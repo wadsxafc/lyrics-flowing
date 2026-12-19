@@ -44,17 +44,34 @@
     return player?.durationKnown !== false && duration > 0 ? Math.min(duration, position) : position;
   }
 
+  function phaseRateFor(player, base=playbackRate(player?.playbackRate)) {
+    const hinted=player?.phaseRate;
+    return player?.phaseAdjusting && Number.isFinite(hinted)
+      ? Math.max(base*.8,Math.min(base*1.2,hinted)) : base;
+  }
+
+  function runningPresentation(predicted,position,base,phaseRate,blend) {
+    const error=position-predicted;
+    const adjust=Math.abs(error)>10 ? error*.55 : 0;
+    if (!blend) return {position:predicted+adjust,rate:base};
+    // A picture can slow down to catch a negative phase change; it should
+    // never run the already visible karaoke highlight backwards to do so.
+    const shown=predicted+Math.max(0,adjust);
+    const rate=Math.max(base*.70,Math.min(base*1.25,phaseRate+(position-shown)/780));
+    return {position:shown,rate};
+  }
+
   function snapshotPosition(player, wallNow = Date.now()) {
     const pos = Math.max(0, Number(player.positionMs) || 0);
     // Main and window share the same wall clock. Only project while playing
     // and only for a credible time in transit; pauses never catch up.
     const age = wallNow - player.positionSampledAt;
     const elapsed = player.status === 'playing' && Number.isFinite(age) && age >= 0 && age <= 5000
-      ? age * playbackRate(player.playbackRate) : 0;
+      ? age * phaseRateFor(player) : 0;
     return playbackPositionWithinTrack(player, pos + elapsed);
   }
 
-  const helpers = { groupSpans, activeIndex, snapshotPosition, playbackRate, playbackPositionWithinTrack };
+  const helpers = { groupSpans, activeIndex, snapshotPosition, playbackRate, playbackPositionWithinTrack, phaseRateFor, runningPresentation };
   if (typeof module === 'object' && module.exports) module.exports = helpers;
   else root.lyricLayoutTools = helpers;
 })(globalThis);
