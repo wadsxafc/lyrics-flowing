@@ -65,9 +65,10 @@ def _decode(encoded):
 
 
 class Pipeline:
-    def __init__(self, api, state, fast, verify, run_id, interval, context, stop):
+    def __init__(self, api, state, fast, verify, run_id, interval, context, stop, notify=None):
         self.api, self.state, self.fast, self.verify = api, state, fast, verify
         self.run_id, self.context, self.stop = run_id, context, stop
+        self.notify = notify
         self.interval = max(SLOW_TARGET, interval) if math.isfinite(interval) else SLOW_TARGET
         self.mailbox = threading.Condition()
         self.wake = threading.Event()
@@ -212,8 +213,13 @@ class Pipeline:
                                                recognizer="digits-roi"))
         if edge:
             packet["phaseEdge"] = edge
-        # Fast packets never wait behind the slow lane's file-sharing retries.
-        if not self.api._write_json_atomic(self.fast, packet, attempts=1, guard=lambda: self.eligible(frame)):
+        # A small push happens before fallback file I/O. Both paths carry
+        # the same generation, so the main process can accept it only once.
+        if not self.eligible(frame):
+            return False
+        queued = self.notify and self.notify(packet)
+        if not queued and not self.api._write_json_atomic(
+                self.fast, packet, attempts=1, guard=lambda: self.eligible(frame)):
             return False
         self.last_sent = numeric
         if seek:
@@ -222,6 +228,8 @@ class Pipeline:
                 self.provisional = (frame.number, numeric, frame.seen)
                 self.pending = Job(frame, token, copy.deepcopy(self.clock))
                 self.mailbox.notify()
+        if queued:
+            self.api._write_json_atomic(self.fast, packet, attempts=1, guard=lambda: self.eligible(frame))
         return seek
 
     def capture_step(self, began):
@@ -333,7 +341,10 @@ class Pipeline:
                 self.completed = (replace(frame, bmp=b""), copy.deepcopy(next_clock), numeric)
                 self.wake.set()
         target, stage = (self.verify, "verify") if job.token else (self.state, "normal")
-        self.api._write_json_atomic(target, self.packet(frame, stage, payload), guard=lambda: self.eligible(
+        packet = self.packet(frame, stage, payload)
+        if job.token and self.notify and self.eligible(frame, verify=True):
+            self.notify(packet)
+        self.api._write_json_atomic(target, packet, guard=lambda: self.eligible(
             frame, verify=bool(job.token), normal=not job.token,
         ))
         if job.token:
@@ -378,5 +389,5 @@ class Pipeline:
                 self.mailbox.notify_all()
 
 
-def run(api, state, fast, verify, run_id, interval, context, stop):
-    Pipeline(api, state, fast, verify, run_id, interval, context, stop).loop()
+def run(api, state, fast, verify, run_id, interval, context, stop, notify=None):
+    Pipeline(api, state, fast, verify, run_id, interval, context, stop, notify).loop()
