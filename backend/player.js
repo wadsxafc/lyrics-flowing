@@ -1108,11 +1108,33 @@ class PlayerService extends EventEmitter {
     if (this.track.knownDurationMs) this.clock.setDuration(this.track.knownDurationMs);
   }
 
+  refreshLyricsForCurrent(expectedKey) {
+    if (!expectedKey || this.track?.songKey !== expectedKey) return false;
+    this._loadLyricsAndArt(this.track);
+    return true;
+  }
+
   _loadLyricsAndArt(track, options = {}) {
     this._abortFetch();
     const token = ++this.fetchToken;
     this.abortController = new AbortController();
     const signal = this.abortController.signal;
+    if (this.options.localLyrics) {
+      let local;
+      try {
+        local = this.options.localLyrics.load({
+          ...track, durationMs: this.actualDurationMs || this.clock.durationMs || 0,
+        });
+      } catch {
+        // A copy damaged on disk must not break the standard fallback.
+        this.log('[player] local lyric copy unavailable; using automatic matching');
+      }
+      if (local) {
+        this.currentSongInfo = null;
+        this._applyLyricsResult(track, local, null, token);
+        return;
+      }
+    }
     const force = !!(options && options.force);
     if (force) this.currentSongInfo = null;
     const cached = force ? null : this.cache.get(track);

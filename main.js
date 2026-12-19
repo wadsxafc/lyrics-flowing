@@ -1,11 +1,12 @@
 'use strict';
 
-const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, screen, nativeTheme } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, screen, nativeTheme, dialog } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
+const { LocalLyricsStore, createLyricActions } = require('./backend/local-lyrics');
 const { PlayerService } = require('./backend/player.js');
 
 const APP_NAME = '浮词';
@@ -52,6 +53,8 @@ let mainWindow = null;
 let tray = null;
 let service = null;
 let activeLyrics = null;
+let localLyrics = null;
+let lyricActions = null;
 let isQuitting = false;
 let rendererReady = false;
 let lastSentCoverVersion = null;
@@ -435,6 +438,10 @@ class DemoDriver extends EventEmitter {
     if (this.demoState === 'idle') {
       return { songKey: '', status: 'idle', lines: [], source: '', format: '', hasWordTiming: false, message: '' };
     }
+    let local;
+    try { local = localLyrics.load(this.getPlayerState()); }
+    catch { log('local demo lyrics unavailable; using bundled example'); }
+    if (local) return { ...local, songKey: this.songKey, status: 'ready', message: '' };
     if (this.demoState === 'loading') {
       return { songKey: this.songKey, status: 'loading', lines: [], source: '', format: '', hasWordTiming: false, message: '正在寻找歌词' };
     }
@@ -453,6 +460,13 @@ class DemoDriver extends EventEmitter {
       hasWordTiming: false,
       message: '',
     };
+  }
+
+  refreshLyricsForCurrent(key) {
+    if (!key || key !== this.getPlayerState().songKey) return false;
+    this.lastLyrics = this.lyricsState();
+    this.emit('lyrics', this.lastLyrics);
+    return true;
   }
 
   getPosition() {
@@ -512,6 +526,22 @@ class DemoDriver extends EventEmitter {
 // Player wiring
 // ---------------------------------------------------------------------------
 function createService() {
+  localLyrics = new LocalLyricsStore(path.join(app.getPath('userData'), 'local-lyrics'));
+  const parent = () => mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() ? [mainWindow] : [];
+  lyricActions = createLyricActions({
+    store: localLyrics,
+    player: () => service,
+    pick: async () => {
+      const result = await dialog.showOpenDialog(...parent(), {
+        title: '为当前歌曲选择本地歌词', properties: ['openFile'],
+        filters: [{ name: '同步歌词 (.lrc)', extensions: ['lrc'] }],
+      });
+      return result.canceled ? null : result.filePaths[0];
+    },
+    report: message => dialog.showMessageBox(...parent(), {
+      type: 'info', title: '本曲歌词', message, buttons: ['知道了'],
+    }),
+  });
   if (demoMode) {
     const demo = new DemoDriver();
     service = demo;
@@ -525,19 +555,24 @@ function createService() {
       pythonPath,
       bridgePath,
       cacheDir,
+      localLyrics,
       iniPath: args.ini || undefined,
       log: (...parts) => log(...parts),
     });
   }
 
   service.on('player', (state) => {
+    const changed = lastStateForBootstrap?.songKey !== state.songKey;
     lastStateForBootstrap = state;
+    if (changed) refreshTrayMenu();
     rememberServiceCover();
     if (rendererReady) sendPlayerState(state);
     updateTrayTooltip(state);
   });
   service.on('lyrics', (lyrics) => {
+    const sourceChanged = activeLyrics?.source !== lyrics.source;
     activeLyrics = lyrics;
+    if (sourceChanged) refreshTrayMenu();
     if (rendererReady) sendToRenderer('lyrics:state', lyrics);
   });
   service.start();
@@ -851,6 +886,7 @@ function quitApp() {
 // Tray
 // ---------------------------------------------------------------------------
 function buildTrayMenu() {
+  const songKey = service?.getPlayerState().songKey || '';
   const visible = !!mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized();
   return Menu.buildFromTemplate([
     { label: '显示浮词', click: () => showWindow() },
@@ -903,6 +939,14 @@ function buildTrayMenu() {
       ],
     },
     { type: 'separator' },
+    {
+      label: '本曲歌词',
+      enabled: !!songKey,
+      submenu: [
+        { label: '使用本地 LRC…', click: () => lyricActions.choose(songKey) },
+        { label: '恢复自动匹配', enabled: !!localLyrics?.has(songKey), click: () => lyricActions.restore(songKey) },
+      ],
+    },
     { label: '退出浮词', click: () => quitApp() },
   ]);
 }
