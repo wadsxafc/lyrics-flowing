@@ -536,7 +536,7 @@ test('a conflicting matched duration triggers one forced lyric rematch', () => {
   service.track = track;
   service.currentSongInfo = { durationMs: 307000 };
   service.actualDurationMs = 214000;
-  service.durationRetryDone = false;
+  service.recordingRetryDone = false;
 
   let deletes = 0;
   const replacements = [];
@@ -547,14 +547,14 @@ test('a conflicting matched duration triggers one forced lyric rematch', () => {
     replacements.push({ nextTrack, options });
   };
 
-  service._maybeRecheckMatchForDuration();
+  service._maybeRecheckRecording();
   assert.equal(deletes, 1);
   assert.equal(replacements.length, 1);
   assert.equal(replacements[0].nextTrack, track);
   assert.deepEqual(replacements[0].options, { force: true });
-  assert.equal(service.durationRetryDone, true);
+  assert.equal(service.recordingRetryDone, true);
 
-  service._maybeRecheckMatchForDuration();
+  service._maybeRecheckRecording();
   assert.equal(deletes, 1);
   assert.equal(replacements.length, 1);
 });

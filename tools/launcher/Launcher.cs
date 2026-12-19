@@ -14,9 +14,7 @@ namespace FiciLauncher
     ///    is opened from another Electron/development tool. In that mode a GUI
     ///    launch can exit silently before any window is shown, so we remove it
     ///    for the child process.
-    ///  - On locked-down machines Electron's Chromium sandbox sometimes fails
-    ///    during startup. If the first process dies quickly, retry once with
-    ///    --no-sandbox. Normal launches keep the sandbox enabled.
+    ///  - An unsuccessful startup is logged without changing the sandbox.
     ///
     /// This executable has no UI. It starts "浮词-app.exe" (the Electron app)
     /// next to itself and exits shortly afterwards.
@@ -41,28 +39,12 @@ namespace FiciLauncher
                 Environment.GetEnvironmentVariable("FICI_LAUNCHER_WAIT"), "1", StringComparison.Ordinal);
             string argLine = JoinArguments(args);
 
-            int first = StartAndObserve(appExe, argLine, baseDir, waitForChild);
-            if (first == 0) return 0;
-
-            StringBuilder log = new StringBuilder();
-            log.AppendLine("[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] 首次启动退出代码: " + first);
-
-            // If the app was already told to disable the sandbox, don't retry.
-            if (argLine.IndexOf("--no-sandbox", StringComparison.OrdinalIgnoreCase) < 0)
+            int code = StartAndObserve(appExe, argLine, baseDir, waitForChild);
+            if (code != 0)
             {
-                string retryArgs = (argLine.Length > 0 ? argLine + " " : "") + "--no-sandbox";
-                int second = StartAndObserve(appExe, retryArgs, baseDir, waitForChild);
-                if (second != 0)
-                {
-                    log.AppendLine("[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] 兼容模式退出代码: " + second);
-                    WriteError(baseDir, log.ToString());
-                }
+                WriteError(baseDir, "启动退出代码: " + code);
             }
-            else
-            {
-                WriteError(baseDir, log.ToString());
-            }
-            return 0;
+            return code;
         }
 
         private static int StartAndObserve(string exe, string arguments, string workDir, bool waitForChild)

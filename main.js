@@ -1,12 +1,15 @@
 'use strict';
 
-const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, screen, nativeTheme } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, screen, nativeTheme, dialog, clipboard } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
+const { LocalLyricsStore, createLyricActions } = require('./backend/local-lyrics');
 const { PlayerService } = require('./backend/player.js');
+const coverPositions = require('./backend/cover-positions.js');
+const { SongAlignmentStore, STEP_MS, LIMIT_MS, alignmentLabel, formatLyricDiagnostic } = require('./backend/lyric-alignment');
 
 const APP_NAME = '浮词';
 const MIN_WINDOW_WIDTH = 560;
@@ -52,6 +55,9 @@ let mainWindow = null;
 let tray = null;
 let service = null;
 let activeLyrics = null;
+let localLyrics = null;
+let lyricActions = null;
+let songAlignment = null;
 let isQuitting = false;
 let rendererReady = false;
 let lastSentCoverVersion = null;
@@ -71,6 +77,7 @@ let windowState = {
   closeHintShown: false,
   backdrop: 'soft',
   lyricLayout: 'center',
+  coverPans: {},
 };
 
 const BACKDROP_PRESETS = new Set(['sharp', 'soft', 'hazy']);
@@ -181,7 +188,8 @@ function loadLastCover() {
     if (!bytes.length) return;
     const hash = crypto.createHash('md5').update(bytes).digest('hex');
     if (meta.hash && meta.hash !== hash) return;
-    lastCover = { buffer: bytes, mime: meta.mime, hash };
+    const key = coverPositions.normalizeCoverKey(meta.key) || `last:${hash}`;
+    lastCover = { buffer: bytes, mime: meta.mime, hash, key };
     log('last artwork loaded', bytes.length, meta.mime);
   } catch {
     lastCover = null;
@@ -192,20 +200,30 @@ function persistLastCover(cover) {
   if (!cover || !cover.buffer || !cover.buffer.length) return;
   const buffer = cover.buffer;
   const hash = crypto.createHash('md5').update(buffer).digest('hex');
-  if (lastCover && lastCover.hash === hash) return;
   const mime = cover.mime || 'image/jpeg';
+  const key = coverPositions.normalizeCoverKey(cover.key) || `last:${hash}`;
+  if (lastCover?.hash === hash && lastCover.key === key) return;
   const fileName = `last-cover-${hash}.img`;
   const dir = app.getPath('userData');
   try {
     fs.mkdirSync(dir, { recursive: true });
     // Content-addressed image file: writing it is safe even if the process is
     // killed before the small JSON pointer is updated.
-    fs.writeFileSync(path.join(dir, fileName), buffer);
+    if (lastCover?.hash !== hash || !fs.existsSync(path.join(dir,fileName))) {
+      fs.writeFileSync(path.join(dir, fileName), buffer);
+    }
     fs.writeFileSync(
       lastCoverMetaPath(),
-      JSON.stringify({ hash, mime, file: fileName, bytes: buffer.length, savedAt: new Date().toISOString() })
+      JSON.stringify({
+        hash,
+        mime,
+        key,
+        file: fileName,
+        bytes: buffer.length,
+        savedAt: new Date().toISOString(),
+      })
     );
-    lastCover = { buffer, mime, hash };
+    lastCover = { buffer, mime, hash, key };
     try {
       for (const name of fs.readdirSync(dir)) {
         if (/^last-cover-.*\.img$/i.test(name) && name !== fileName) {
@@ -223,19 +241,23 @@ function rememberServiceCover() {
   const current = coverFromService();
   if (!current) return;
   const version = current.version || `raw:${current.mime || 'image/jpeg'}:${current.buffer.length}`;
-  if (version === lastPersistedServiceCoverVersion) return;
-  lastPersistedServiceCoverVersion = version;
+  const identity = version + '|' + String(current.key || '');
+  if (identity === lastPersistedServiceCoverVersion) return;
+  lastPersistedServiceCoverVersion = identity;
   persistLastCover(current);
 }
 
 function effectiveCover() {
   const current = coverFromService();
   if (current) return current;
+  // A backdrop may bridge a loading gap, but it is not artwork for the new
+  // track. Its stored crop is not adopted or edited as that track's crop.
   if (lastCover && lastCover.buffer && lastCover.buffer.length) {
     return {
       buffer: lastCover.buffer,
       mime: lastCover.mime || 'image/jpeg',
       version: `last:${lastCover.hash}`,
+      key: lastCover.key || `last:${lastCover.hash}`,
       fallback: true,
     };
   }
@@ -272,6 +294,7 @@ function loadWindowState() {
       windowState.lyricLayout = LYRIC_LAYOUT_PRESETS.has(parsed.lyricLayout)
         ? parsed.lyricLayout
         : 'center';
+      windowState.coverPans = coverPositions.normalizeCoverPositions(parsed.coverPans);
     }
   } catch {
     /* first run */
@@ -435,6 +458,10 @@ class DemoDriver extends EventEmitter {
     if (this.demoState === 'idle') {
       return { songKey: '', status: 'idle', lines: [], source: '', format: '', hasWordTiming: false, message: '' };
     }
+    let local;
+    try { local = localLyrics.load(this.getPlayerState()); }
+    catch { log('local demo lyrics unavailable; using bundled example'); }
+    if (local) return { ...local, songKey: this.songKey, status: 'ready', message: '' };
     if (this.demoState === 'loading') {
       return { songKey: this.songKey, status: 'loading', lines: [], source: '', format: '', hasWordTiming: false, message: '正在寻找歌词' };
     }
@@ -453,6 +480,13 @@ class DemoDriver extends EventEmitter {
       hasWordTiming: false,
       message: '',
     };
+  }
+
+  refreshLyricsForCurrent(key) {
+    if (!key || key !== this.getPlayerState().songKey) return false;
+    this.lastLyrics = this.lyricsState();
+    this.emit('lyrics', this.lastLyrics);
+    return true;
   }
 
   getPosition() {
@@ -499,8 +533,8 @@ class DemoDriver extends EventEmitter {
   }
 
   getCover() {
-    if (this.demoState === 'idle') return { buffer: null, mime: '', version: '' };
-    return { buffer: this.coverBuffer, mime: 'image/jpeg', version: 'demo:cover' };
+    if (this.demoState === 'idle') return { buffer: null, mime: '', version: '', key: '' };
+    return { buffer: this.coverBuffer, mime: 'image/jpeg', version: 'demo:cover', key: 'demo:cover' };
   }
 
   getLyricsState() {
@@ -512,6 +546,23 @@ class DemoDriver extends EventEmitter {
 // Player wiring
 // ---------------------------------------------------------------------------
 function createService() {
+  localLyrics = new LocalLyricsStore(path.join(app.getPath('userData'), 'local-lyrics'));
+  songAlignment = new SongAlignmentStore(path.join(app.getPath('userData'), 'lyric-alignment'));
+  const parent = () => mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() ? [mainWindow] : [];
+  lyricActions = createLyricActions({
+    store: localLyrics,
+    player: () => service,
+    pick: async () => {
+      const result = await dialog.showOpenDialog(...parent(), {
+        title: '为当前歌曲选择本地歌词', properties: ['openFile'],
+        filters: [{ name: '同步歌词 (.lrc)', extensions: ['lrc'] }],
+      });
+      return result.canceled ? null : result.filePaths[0];
+    },
+    report: message => dialog.showMessageBox(...parent(), {
+      type: 'info', title: '本曲歌词', message, buttons: ['知道了'],
+    }),
+  });
   if (demoMode) {
     const demo = new DemoDriver();
     service = demo;
@@ -525,19 +576,30 @@ function createService() {
       pythonPath,
       bridgePath,
       cacheDir,
+      localLyrics,
       iniPath: args.ini || undefined,
       log: (...parts) => log(...parts),
     });
   }
 
   service.on('player', (state) => {
+    const previous = lastStateForBootstrap;
+    const changed = previous?.songKey !== state.songKey || previous?.localLyricsKey !== state.localLyricsKey;
+    if (changed && state.songKey && previous?.songKey === state.songKey &&
+        previous.trackRevision === state.trackRevision) {
+      try { songAlignment.refine(songAlignmentKey(previous), songAlignmentKey(state)); }
+      catch { log('lyric alignment metadata left unchanged'); }
+    }
     lastStateForBootstrap = state;
+    if (changed) refreshTrayMenu();
     rememberServiceCover();
     if (rendererReady) sendPlayerState(state);
     updateTrayTooltip(state);
   });
   service.on('lyrics', (lyrics) => {
+    const sourceChanged = activeLyrics?.source !== lyrics.source;
     activeLyrics = lyrics;
+    if (sourceChanged) refreshTrayMenu();
     if (rendererReady) sendToRenderer('lyrics:state', lyrics);
   });
   service.start();
@@ -551,12 +613,17 @@ function coverFromService() {
 }
 
 function enrichPlayerState(state, forceCover) {
-  const out = { ...state };
+  const out = { ...state, lyricAdvanceMs: songAlignment?.get(songAlignmentKey(state)) || 0 };
   const cover = effectiveCover();
   const version = cover && cover.version ? cover.version : '';
   out.hasCover = !!cover;
   out.coverVersion = version;
+  out.coverKey = cover ? cover.key || version : '';
   out.coverIsFallback = !!(cover && cover.fallback);
+  out.coverPan =
+    out.coverKey && !screenshotMode
+      ? coverPositions.getCoverPosition(windowState.coverPans, out.coverKey)
+      : null;
   if (version) {
     if (forceCover || version !== lastSentCoverVersion) {
       out.coverDataUrl = `data:${cover.mime || 'image/jpeg'};base64,${cover.buffer.toString('base64')}`;
@@ -580,6 +647,17 @@ function sendToRenderer(channel, payload) {
 
 function sendPlayerState(state) {
   sendToRenderer('player:state', enrichPlayerState(state, false));
+}
+
+function playbackSnapshot(forceCover = false) {
+  return {
+    player: service ? enrichPlayerState(service.getPlayerState(), forceCover) : null,
+    lyrics: activeLyrics || (service && service.getLyricsState ? service.getLyricsState() : null),
+  };
+}
+
+function sendPlaybackSnapshot() {
+  if (service && rendererReady) sendToRenderer('app:playback-snapshot', playbackSnapshot());
 }
 
 function updateTrayTooltip(state) {
@@ -722,13 +800,13 @@ function createWindow() {
   mainWindow.on('show', () => {
     refreshTrayMenu();
     sendWindowState();
-    if (service && rendererReady) sendPlayerState(service.getPlayerState());
+    sendPlaybackSnapshot();
   });
   mainWindow.on('hide', refreshTrayMenu);
   mainWindow.on('focus', () => {
-    // The renderer may have been suspended while another window covered it.
-    // Push the authoritative local-clock position right away on return.
-    if (service && rendererReady) sendPlayerState(service.getPlayerState());
+    // Desktop visibility events are not guaranteed while background
+    // throttling is disabled. On return, send position and lyrics together.
+    sendPlaybackSnapshot();
   });
 
   mainWindow.on('close', (event) => {
@@ -758,7 +836,7 @@ function createWindow() {
   mainWindow.on('restore', () => {
     refreshTrayMenu();
     sendWindowState();
-    if (service && rendererReady) sendPlayerState(service.getPlayerState());
+    sendPlaybackSnapshot();
   });
 }
 
@@ -850,7 +928,42 @@ function quitApp() {
 // ---------------------------------------------------------------------------
 // Tray
 // ---------------------------------------------------------------------------
+function songAlignmentKey(track) {
+  return track?.localLyricsKey || track?.songKey || '';
+}
+
+function currentMenuTrack(openedFor) {
+  const current = service?.getPlayerState();
+  if (!openedFor?.songKey || openedFor.songKey !== current?.songKey ||
+      openedFor.trackRevision !== current.trackRevision) return null;
+  return current;
+}
+
+function adjustSongAlignment(openedFor, delta) {
+  const now = currentMenuTrack(openedFor);
+  if (!now || !songAlignment) return;
+  const key = songAlignmentKey(now);
+  try {
+    songAlignment.set(key, delta === null ? 0 : songAlignment.get(key) + delta);
+    sendPlaybackSnapshot();
+    refreshTrayMenu();
+  } catch {
+    dialog.showMessageBox({
+      type:'info',title:'对齐时间',message:'没有保存这首歌的对齐设置。请稍后重试。',buttons:['知道了'],
+    }).catch(() => {});
+  }
+}
+
+function copyLyricDiagnostic(openedFor) {
+  if (!currentMenuTrack(openedFor)) return;
+  const info = service.getLyricDiagnostic?.() || {source:'demo', cache:'unused', clockSource:'estimate'};
+  clipboard.writeText(formatLyricDiagnostic(info));
+}
+
 function buildTrayMenu() {
+  const track = service?.getPlayerState();
+  const songKey = track?.songKey || '';
+  const advance = songAlignment?.get(songAlignmentKey(track)) || 0;
   const visible = !!mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized();
   return Menu.buildFromTemplate([
     { label: '显示浮词', click: () => showWindow() },
@@ -903,6 +1016,24 @@ function buildTrayMenu() {
       ],
     },
     { type: 'separator' },
+    {
+      label: '本曲歌词',
+      enabled: !!songKey,
+      submenu: [
+        { label: '使用本地 LRC…', click: () => lyricActions.choose(songKey).finally(refreshTrayMenu) },
+        { label: '恢复自动匹配', enabled: !!localLyrics?.has(track?.localLyricsKey || songKey), click: () => lyricActions.restore(songKey).finally(refreshTrayMenu) },
+        {
+          label:'对齐时间',
+          submenu:[
+            {label:alignmentLabel(advance), enabled:false},
+            {label:'歌词提前 0.1 秒', enabled:advance < LIMIT_MS, click:()=>adjustSongAlignment(track, STEP_MS)},
+            {label:'歌词延后 0.1 秒', enabled:advance > -LIMIT_MS, click:()=>adjustSongAlignment(track,-STEP_MS)},
+            {label:'恢复原时间', enabled:advance !== 0, click:()=>adjustSongAlignment(track, null)},
+          ],
+        },
+        {label:'复制对齐诊断',click:()=>copyLyricDiagnostic(track)},
+      ],
+    },
     { label: '退出浮词', click: () => quitApp() },
   ]);
 }
@@ -949,11 +1080,8 @@ ipcMain.handle('app:get-state', (event) => {
   if (!mainWindow || event.sender !== mainWindow.webContents) {
     return { player: null, lyrics: null };
   }
-  const player = service ? enrichPlayerState(service.getPlayerState(), true) : null;
-  const lyrics = activeLyrics || (service && service.getLyricsState ? service.getLyricsState() : null);
   return {
-    player,
-    lyrics,
+    ...playbackSnapshot(true),
     settings: settingsPayload(),
     window: windowStatePayload(),
   };
@@ -969,6 +1097,19 @@ ipcMain.on('window:show-menu', (event) => {
 ipcMain.on('layout:toggle', (event) => {
   if (!mainWindow || event.sender !== mainWindow.webContents) return;
   toggleLyricLayout();
+});
+
+ipcMain.on('cover-pan:set', (event, payload) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return;
+  if (!payload || typeof payload !== 'object') return;
+  const stored = coverPositions.rememberCoverPosition(
+    windowState.coverPans,
+    payload.key,
+    payload.x,
+    payload.y
+  );
+  if (!stored) return;
+  if (!screenshotMode) scheduleSaveState();
 });
 
 // ---------------------------------------------------------------------------

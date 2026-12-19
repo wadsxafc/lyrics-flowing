@@ -392,7 +392,7 @@ function scoreCandidate(candidate, title, artist, durationMs, album = '') {
   };
 }
 
-async function searchKugouSong({ title, artist, durationMs = 0, album = '', signal } = {}) {
+async function searchKugouSong({ title, artist, durationMs = 0, actualDurationMs = 0, album = '', signal } = {}) {
   const parts = splitTitleArtist(title, artist);
   const queryTitle = cleanTitleForSearch(parts.title);
   const queryArtist = parts.artist;
@@ -443,7 +443,8 @@ async function searchKugouSong({ title, artist, durationMs = 0, album = '', sign
   }
 
   const candidates = Array.from(merged.values()).sort((a, b) => b.score - a.score);
-  const best = candidates.find((c) => c.titleStrong && c.score > 40) || null;
+  const wanted = { title: parts.title, artist: queryArtist, durationMs: actualDurationMs };
+  const best = candidates.find(c => c.titleStrong && c.score > 40 && !recordingConflict(wanted, c)) || null;
   if (best) return { best, candidates, keyword: best.keyword || keywords[0] };
   if (lastError && !candidates.length) {
     const err = new Error(`酷狗歌曲搜索失败：${lastError.message}`);
@@ -496,9 +497,9 @@ function parseTimeText(text) {
 function parseKrc(text, options = {}) {
   const raw = String(text || '').replace(/^\uFEFF/, '');
   const { title = '', artist = '', durationMs = 0 } = options;
-  let offsetMs = 0;
-  const tag =
-    /^\[(?:offset|total|ti|ar|al|by|id|hash|sign|qq|language):([^\]]*)\]/i;
+  // A KRC offset applies to the whole file, even after the timed rows.
+  const offsetMatch = /^[ \t]*\[offset[ \t]*:[ \t]*([+-]?\d+)[ \t]*\]/im.exec(raw);
+  const offsetMs = offsetMatch ? Number(offsetMatch[1]) || 0 : 0;
   let totalMs = 0;
 
   const lines = [];
@@ -506,11 +507,6 @@ function parseKrc(text, options = {}) {
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
 
-    const off = /^\[offset:(-?\d+)\]$/i.exec(trimmed);
-    if (off) {
-      offsetMs = Number(off[1]) || 0;
-      continue;
-    }
     const total = /^\[total:(\d+)\]$/i.exec(trimmed);
     if (total) {
       totalMs = Number(total[1]) || 0;
@@ -532,8 +528,10 @@ function parseKrc(text, options = {}) {
       const wText = decodeEntities(wm[3]);
       words.push({
         text: wText,
-        start: Math.max(0, wStart + offsetMs),
-        end: Math.max(0, wStart + offsetMs + Math.max(0, wDur)),
+        // Keep pre-zero word coordinates. Flattening them to zero would
+        // make a syllable that finished before the track appear sung at 0ms.
+        start: wStart + offsetMs,
+        end: wStart + offsetMs + Math.max(1, wDur),
       });
     }
 
@@ -541,26 +539,27 @@ function parseKrc(text, options = {}) {
     let displayText = (cleanWords.length ? cleanWords.map((w) => w.text).join('') : stripTags(body)).trim();
     if (!displayText) continue;
 
-    const lineStart = Math.max(0, start + offsetMs);
-    let lineEnd = lineStart + Math.max(0, duration);
-    if (!duration) lineEnd = lineStart + Math.max(1200, displayText.length * 500);
+    const shiftedStart = start + offsetMs;
+    const lineEnd = shiftedStart + (duration || Math.max(1200, displayText.length * 500));
+    if (lineEnd <= 0) continue;
 
     lines.push({
-      start: lineStart,
+      start: Math.max(0, shiftedStart),
       end: lineEnd,
+      shiftedStart,
       text: displayText,
       words: cleanWords.length
         ? cleanWords.map((w) => ({
             text: w.text,
             start: w.start,
-            end: Math.max(w.start + 10, w.end),
+            end: w.end,
           }))
         : undefined,
       order: lines.length,
     });
   }
 
-  lines.sort((a, b) => a.start - b.start || a.order - b.order);
+  lines.sort((a, b) => a.shiftedStart - b.shiftedStart || a.order - b.order);
   // Remove a tiny amount of KRC noise: duplicate timestamps with empty text.
   const seen = new Set();
   const deduped = [];
@@ -578,7 +577,6 @@ function parseKrc(text, options = {}) {
     if (!line.end || line.end <= line.start) {
       line.end = nextStart > line.start ? nextStart : line.start + Math.max(1500, line.text.length * 500);
     }
-    if (line.end < line.start + 500) line.end = line.start + 500;
   }
 
   const candidateTitle = title || firstTag(raw, 'ti');
@@ -625,7 +623,7 @@ function parseLrc(text, options = {}) {
   const raw = String(text || '').replace(/^\uFEFF/, '');
   const { title = '', artist = '', durationMs = 0 } = options;
   let offsetMs = 0;
-  const offsetMatch = /^\[offset:(-?\d+)\]/im.exec(raw);
+  const offsetMatch = /^[ \t]*\[offset[ \t]*:[ \t]*([+-]?\d+)[ \t]*\]/im.exec(raw);
   if (offsetMatch) offsetMs = Number(offsetMatch[1]) || 0;
   const totalMatch = /^\[total:(\d+)\]/im.exec(raw);
   const totalMs = totalMatch ? Number(totalMatch[1]) || 0 : 0;
@@ -754,7 +752,75 @@ async function downloadLyricsContent({ id, accesskey, fmt, signal }) {
   return { content: json.content, format: fmt, json };
 }
 
-function parseDownloadedLyrics(download, options) {
+// Some catalog entries are real instrumental recordings, while other entries
+// return a timed service notice under vocal metadata. A notice alone isn't
+// synchronized lyrics. Keep legitimate one-line lyrics and a user-imported LRC.
+function isInstrumentalNotice(value) {
+  const text = stripTags(value).normalize('NFKC')
+    .replace(/[純樂請賞無詞該為]/gu, ch => ({純:'纯',樂:'乐',請:'请',賞:'赏',無:'无',詞:'词',該:'该',為:'为'})[ch])
+    .replace(/[^\p{L}\p{N}]+/gu, '');
+  return /^(?:(?:本曲|本歌曲|该歌曲|此歌曲|此曲)为)?(?:没有填词的)?(?:纯音乐|伴奏)(?:请(?:您)?欣赏|无歌词|暂无歌词|暂时没有歌词)$/u.test(text);
+}
+
+function usableAutomaticLyrics(result, onNotice) {
+  if (!Array.isArray(result?.lines)) return null;
+  let noticeFound = false;
+  const lines = result.lines.filter(line => {
+    if (typeof line?.text !== 'string' || !line.text.trim()) return false;
+    if (!isInstrumentalNotice(line.text)) return true;
+    noticeFound = true;
+    return false;
+  });
+  if (noticeFound && typeof onNotice === 'function') onNotice();
+  if (!lines.length) return null;
+  if (lines.length === result.lines.length) return result;
+  return {...result, lines: lines.map((line, index) => ({...line, index})),
+    hasWordTiming:lines.some(line => Array.isArray(line.words) && line.words.length > 0)};
+}
+
+function artistEvidence(wanted, proposed) {
+  const originals = splitArtists(wanted).map(normalizeArtistName).filter(Boolean);
+  const candidates = splitArtists(proposed).map(normalizeArtistName).filter(Boolean);
+  return {
+    known: originals.length > 0,
+    conflicts: originals.length > 0 && candidates.length > 0 && !originals.some(a => candidates.includes(a)),
+    matches: originals.some(a => candidates.includes(a)),
+  };
+}
+
+function markedlyDifferentDuration(actualMs, candidateMs) {
+  // Reject only against a real playback duration, not against an inferred
+  // track length or ambiguous small seconds values.
+  return Number.isFinite(actualMs) && actualMs >= 30000 &&
+    Number.isFinite(candidateMs) && candidateMs >= 10000 &&
+    Math.abs(candidateMs - actualMs) > Math.max(15000, actualMs * 0.15);
+}
+
+function recordingConflict(wanted, candidate) {
+  if (!candidate) return '';
+  if (artistEvidence(wanted.artist, candidate.artist).conflicts) return 'artist';
+  if (markedlyDifferentDuration(wanted.durationMs, candidate.durationMs)) return 'duration';
+  const versions = versionMatchInfo(wanted.title, candidate.title);
+  return [...versions.got].some(tag => !versions.wanted.has(tag)) ? 'version' : '';
+}
+
+function lyricCandidateCompatible(candidate, wantedTitle, wantedArtist, pinnedHash, actualDurationMs) {
+  const rawTitle = candidate.song || candidate.songname || '';
+  const { wanted, got } = versionMatchInfo(wantedTitle, rawTitle);
+  if ([...got].some(tag => !wanted.has(tag))) return false;
+  if (markedlyDifferentDuration(actualDurationMs, Number(candidate.duration))) return false;
+
+  const artist = artistEvidence(wantedArtist, candidate.singer || candidate.singername || '');
+  const title = normalizeText(cleanTitleForSearch(wantedTitle));
+  const proposedTitle = normalizeText(cleanTitleForSearch(rawTitle));
+  // A guessed hash is useful absent metadata, but never better evidence than
+  // an explicit different singer or title in the response.
+  if (artist.conflicts || (title && proposedTitle && diceSimilarity(title, proposedTitle) < 0.65)) return false;
+  if (pinnedHash) return true;
+  return !!title && title === proposedTitle && (!artist.known || artist.matches);
+}
+
+function parseDownloadedLyrics(download, options, onNotice) {
   // downloadLyricsContent stores the requested format under `format`; older
   // callers and test fixtures may pass `fmt`. Accept both, otherwise every KRC
   // response silently falls through to the plain-LRC parser and is lost.
@@ -767,14 +833,13 @@ function parseDownloadedLyrics(download, options) {
       return null;
     }
     const trimmed = text.trimStart();
-    if (/^\[\d+,\d+\]/m.test(text)) {
-      const parsed = parseKrc(text, options);
-      if (parsed.lines.length) return parsed;
+    if (/^[ \t]*\[\d+,\d+\]/m.test(text)) {
+      const parsed = usableAutomaticLyrics(parseKrc(text, options), onNotice);
+      if (parsed) return parsed;
     }
     // Some songs labelled KRC are actually plain LRC.  Parse that too.
     if (trimmed.includes('[')) {
-      const parsed = parseLrc(text, options);
-      if (parsed.lines.length) return parsed;
+      return usableAutomaticLyrics(parseLrc(text, options), onNotice);
     }
     return null;
   }
@@ -786,8 +851,7 @@ function parseDownloadedLyrics(download, options) {
     return null;
   }
   if (!text.trim()) return null;
-  const parsed = parseLrc(text, options);
-  return parsed.lines.length ? parsed : null;
+  return usableAutomaticLyrics(parseLrc(text, options), onNotice);
 }
 
 async function getLyricCandidates({ keyword, durationMs = 0, hash = '', signal }) {
@@ -821,7 +885,7 @@ async function getLyricCandidates({ keyword, durationMs = 0, hash = '', signal }
  * Returns null when genuinely no timed lyrics are available, and throws on
  * network errors so the caller can show a retry state.
  */
-async function fetchLyrics({ title, artist, durationMs = 0, album = '', signal, songInfo = null } = {}) {
+async function fetchLyrics({ title, artist, durationMs = 0, actualDurationMs = 0, album = '', signal, songInfo = null, onNotice } = {}) {
   const parts = splitTitleArtist(title, artist);
   const wantedTitle = parts.title;
   const wantedArtist = parts.artist;
@@ -829,7 +893,7 @@ async function fetchLyrics({ title, artist, durationMs = 0, album = '', signal, 
   let match = songInfo;
   if (!match) {
     try {
-      const result = await searchKugouSong({ title: wantedTitle, artist: wantedArtist, durationMs, album, signal });
+      const result = await searchKugouSong({ title: wantedTitle, artist: wantedArtist, durationMs, actualDurationMs, album, signal });
       match = result.best;
     } catch (err) {
       // Search failing should not prevent us from trying the lyrics endpoint
@@ -839,6 +903,7 @@ async function fetchLyrics({ title, artist, durationMs = 0, album = '', signal, 
     }
   }
 
+  if (recordingConflict({title:wantedTitle, artist:wantedArtist, durationMs:actualDurationMs}, match)) match = null;
   const finalDuration = durationMs || (match ? match.durationMs : 0) || 0;
   const hash = match ? match.hash : '';
   const keyword = match
@@ -847,9 +912,12 @@ async function fetchLyrics({ title, artist, durationMs = 0, album = '', signal, 
 
   const queries = [];
   if (hash) queries.push({ keyword, durationMs: finalDuration, hash });
-  queries.push({ keyword: wantedTitle || keyword, durationMs: finalDuration, hash });
-  if (wantedArtist && keyword !== `${wantedArtist} - ${wantedTitle}`) {
-    queries.push({ keyword: `${wantedArtist} - ${wantedTitle}`, durationMs: finalDuration, hash: '' });
+  // A matched hash can itself return the instrumental notice. Search without
+  // that pin before giving up, even when its title/artist exactly matched.
+  const qualified = [wantedArtist, wantedTitle].filter(Boolean).join(' - ');
+  if (qualified) queries.push({ keyword: qualified, durationMs: finalDuration, hash: '' });
+  if (wantedTitle && wantedTitle !== qualified) {
+    queries.push({ keyword: wantedTitle, durationMs: finalDuration, hash: '' });
   }
 
   let lastError = null;
@@ -866,6 +934,7 @@ async function fetchLyrics({ title, artist, durationMs = 0, album = '', signal, 
     if (!candidates.length) continue;
 
     const ranked = candidates
+      .filter(c => c?.id && c.accesskey && lyricCandidateCompatible(c, wantedTitle, wantedArtist, query.hash, actualDurationMs))
       .map((c) => ({ c, score: scoreLyricCandidate(c, wantedTitle, wantedArtist, finalDuration) }))
       .sort((a, b) => b.score - a.score)
       .map((x) => x.c);
@@ -886,28 +955,28 @@ async function fetchLyrics({ title, artist, durationMs = 0, album = '', signal, 
             title: wantedTitle,
             artist: wantedArtist,
             durationMs: finalDuration,
-          });
+          }, onNotice);
           if (parsed && parsed.lines.length) {
+            // The pin that started a lookup isn't proof it supplied the lyrics.
+            // Report the actual recording candidate so later clock metadata can
+            // reject a mismatched fallback instead of validating the first hit.
+            const pinned = query.hash ? match : null;
+            const candidateDuration = Number(candidate.duration);
+            const selectedDuration = Number.isFinite(candidateDuration) && candidateDuration >= 10000
+              ? candidateDuration : Number(pinned?.durationMs) || 0;
             return {
               source: 'kugou',
+              lookupMode: query.hash ? 'hash' : 'metadata',
               format: parsed.format,
               lines: parsed.lines,
               hasWordTiming: parsed.hasWordTiming,
               totalMs: parsed.totalMs || finalDuration,
-              matchedSong: match
-                ? {
-                    title: match.title,
-                    artist: match.artist,
-                    album: match.album,
-                    durationMs: match.durationMs,
-                    hash: match.hash,
-                    coverUrl: match.coverUrl,
-                  }
-                : {
-                    title: candidate.song || wantedTitle,
-                    artist: candidate.singer || wantedArtist,
-                    durationMs: Number(candidate.duration) || finalDuration,
-                  },
+              matchedSong: {
+                title: candidate.song || candidate.songname || pinned?.title || wantedTitle,
+                artist: candidate.singer || candidate.singername || pinned?.artist || wantedArtist,
+                durationMs: selectedDuration,
+                ...(pinned ? {album:pinned.album, hash:pinned.hash, coverUrl:pinned.coverUrl} : {}),
+              },
             };
           }
         } catch (err) {
@@ -950,6 +1019,8 @@ module.exports = {
   parseKrc,
   parseLrc,
   fetchLyrics,
+  usableAutomaticLyrics,
+  recordingConflict,
   cacheKeyForSong,
   albumsCompatible,
   albumMatchScore,

@@ -8,9 +8,14 @@ $exeSource = Join-Path $electronDist 'electron.exe'
 $python = Join-Path $root 'runtime\python\python.exe'
 $icon = Join-Path $root 'assets\icon.ico'
 $rcedit = Join-Path $root 'tools\vendor\rcedit-x64.exe'
-$launcherSource = Join-Path $root 'tools\launcher\launcher.exe'
+$launcherSource = Join-Path $root 'tools\launcher\Launcher.cs'
 $appName = '浮词'
-$version = '1.0.12'
+$package = Get-Content -LiteralPath (Join-Path $root 'package.json') -Raw | ConvertFrom-Json
+$version = [string]$package.version
+# Win32 FileVersion resource is numeric; the archive and Node manifest carry the prerelease identifier.
+$numeric = ($version -split '[-+]')[0]
+if ($numeric -notmatch '^\d+\.\d+\.\d+$') { throw "无效版本：$version" }
+$peVersion = "$numeric.0"
 $distRoot = Join-Path $root 'dist'
 $dest = Join-Path $distRoot $appName
 $zip = Join-Path $distRoot ("{0}-{1}-win64.zip" -f $appName, $version)
@@ -36,7 +41,8 @@ Copy-Item -LiteralPath $electronDist -Destination $dest -Recurse -Force
 $coreExe = Join-Path $dest "$appName-app.exe"
 $launcherExe = Join-Path $dest "$appName.exe"
 Rename-Item -LiteralPath (Join-Path $dest 'electron.exe') -NewName "$appName-app.exe"
-Copy-Item -LiteralPath $launcherSource -Destination $launcherExe -Force
+# Build the maintained launcher, not a stale binary with different behavior.
+Add-Type -Path $launcherSource -OutputAssembly $launcherExe -OutputType WindowsApplication
 
 # Keep the UI languages most users need; Chromium falls back to en-US.
 $locales = Join-Path $dest 'locales'
@@ -55,7 +61,7 @@ Write-Host '复制应用文件…'
 $appDir = Join-Path $dest 'resources\app'
 New-Item -ItemType Directory -Path $appDir -Force | Out-Null
 
-foreach ($file in @('main.js', 'preload.js', 'package.json', 'README.md')) {
+foreach ($file in @('main.js', 'preload.js', 'package.json', 'README.md', 'LICENSE')) {
     Copy-Item -LiteralPath (Join-Path $root $file) -Destination (Join-Path $appDir $file) -Force
 }
 foreach ($dir in @('src', 'assets', 'backend', 'runtime')) {
@@ -83,8 +89,8 @@ if (Test-Path -LiteralPath $rcedit) {
     Write-Host '写入图标和版本信息…'
     & $rcedit $coreExe `
         --set-icon $icon `
-        --set-file-version "$version.0" `
-        --set-product-version "$version.0" `
+        --set-file-version $peVersion `
+        --set-product-version $peVersion `
         --set-version-string 'ProductName' $appName `
         --set-version-string 'FileDescription' '浮词 · 酷狗音乐歌词窗核心' `
         --set-version-string 'CompanyName' '浮词' `
@@ -96,8 +102,8 @@ if (Test-Path -LiteralPath $rcedit) {
     }
     & $rcedit $launcherExe `
         --set-icon $icon `
-        --set-file-version "$version.0" `
-        --set-product-version "$version.0" `
+        --set-file-version $peVersion `
+        --set-product-version $peVersion `
         --set-version-string 'ProductName' $appName `
         --set-version-string 'FileDescription' '浮词启动器' `
         --set-version-string 'CompanyName' '浮词' `

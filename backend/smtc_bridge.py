@@ -120,6 +120,7 @@ class MediaBridge:
     def __init__(self) -> None:
         self.manager = None
         self.last_payload: str | None = None
+        self.sequence = 0
         self.last_cover_hash: str | None = None
         self.last_cover_mime: str = ""
 
@@ -149,12 +150,6 @@ class MediaBridge:
             return self._idle("等待酷狗音乐播放")
 
         source = getattr(session, "source_app_user_model_id", "") or "kugou"
-        status = "unknown"
-        try:
-            status = _status_name(session.get_playback_info().playback_status)
-        except Exception:
-            pass
-
         title = artist = album = ""
         media = None
         try:
@@ -174,21 +169,30 @@ class MediaBridge:
         except Exception:
             pass
 
+        # Read status next to the timeline, after the asynchronous metadata
+        # request. Position is only valid at LastUpdatedTime; the Electron
+        # clock advances from each new anchor, not from repeated snapshots.
+        status = "unknown"
+        playback_rate = None
+        try:
+            playback = session.get_playback_info()
+            status = _status_name(playback.playback_status)
+            value = playback.playback_rate
+            if value is not None and 0.25 <= value <= 4:
+                playback_rate = float(value)
+        except Exception:
+            pass
         position_ms = 0
         duration_ms = 0
+        timeline_updated_at = None
         try:
             timeline = session.get_timeline_properties()
             start_ms = _timedelta_ms(timeline.start_time)
             duration_ms = max(0, _timedelta_ms(timeline.end_time) - start_ms)
             position_ms = max(0, _timedelta_ms(timeline.position) - start_ms)
-            if status == "playing" and duration_ms > 0:
-                try:
-                    age = (time.time() - timeline.last_updated_time.timestamp()) * 1000.0
-                except Exception:
-                    age = 0.0
-                if 0 < age < 15000:
-                    position_ms += int(age)
-                position_ms = min(position_ms, duration_ms)
+            updated = int(timeline.last_updated_time.timestamp() * 1000)
+            if updated > 0:
+                timeline_updated_at = updated
         except Exception:
             pass
 
@@ -199,8 +203,10 @@ class MediaBridge:
             "artist": artist,
             "album": album,
             "status": status,
+            "playbackRate": playback_rate,
             "positionMs": int(position_ms),
             "durationMs": int(duration_ms),
+            "timelineUpdatedAt": timeline_updated_at,
             "coverHash": "",
             "coverMime": "",
         }
@@ -266,9 +272,11 @@ class MediaBridge:
             err = {"type": "error", "error": str(exc) or exc.__class__.__name__}
             self._write_error(err, state_file)
             return
-        line = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
-        if only_on_change and line == self.last_payload:
+        payload = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+        if only_on_change and payload == self.last_payload:
             return
+        state["bridgeSequence"] = self.sequence + 1
+        line = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
         if state_file:
             if not _write_state_file(state_file, line):
                 # Keep last_payload unchanged so the next tick retries the write.
@@ -276,7 +284,8 @@ class MediaBridge:
         else:
             sys.stdout.write(line + "\n")
             sys.stdout.flush()
-        self.last_payload = line
+        self.sequence += 1
+        self.last_payload = payload
 
     @staticmethod
     def _write_error(err: dict, state_file: str | None) -> None:

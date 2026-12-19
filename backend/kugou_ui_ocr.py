@@ -190,6 +190,16 @@ def find_kugou_window():
     return max(candidates, key=lambda item: item["score"])
 
 
+def _timed_capture(call, *args):
+    """Measure the image copy itself, without window search or OCR latency."""
+    started_at = time.time_ns() // 1_000_000
+    started_ns = time.monotonic_ns()
+    copied = call(*args)
+    elapsed_ns = time.monotonic_ns() - started_ns
+    finished_at = started_at + max(0, (elapsed_ns + 999_999) // 1_000_000)
+    return copied, started_at, finished_at
+
+
 def capture_bottom_bmp(hwnd, info=None):
     """Capture KuGou's bottom player bar as a 24-bit BMP byte string.
 
@@ -226,9 +236,9 @@ def capture_bottom_bmp(hwnd, info=None):
             raise OSError("CreateCompatibleBitmap failed")
         old = GDI32.SelectObject(mem_dc, bitmap)
         selected = True
-        ok = USER32.PrintWindow(hwnd, mem_dc, 2)
+        ok, capture_start, capture_end = _timed_capture(USER32.PrintWindow, hwnd, mem_dc, 2)
         if not ok:
-            ok = USER32.PrintWindow(hwnd, mem_dc, 0)
+            ok, capture_start, capture_end = _timed_capture(USER32.PrintWindow, hwnd, mem_dc, 0)
         if ok:
             capture_method = "printwindow"
         else:
@@ -236,11 +246,16 @@ def capture_bottom_bmp(hwnd, info=None):
             # example when this app is started from a low-integrity sandbox
             # while KuGou runs at medium integrity).  The already-rendered
             # window surface is still readable with a GDI BitBlt.
-            if not GDI32.BitBlt(mem_dc, 0, 0, width, height, window_dc, 0, 0, 0x00CC0020):
+            ok, capture_start, capture_end = _timed_capture(
+                GDI32.BitBlt, mem_dc, 0, 0, width, height, window_dc, 0, 0, 0x00CC0020
+            )
+            if not ok:
                 raise OSError("PrintWindow and BitBlt failed")
             capture_method = "bitblt"
         if info is not None:
             info["captureMethod"] = capture_method
+            info["captureStartAt"] = capture_start
+            info["captureEndAt"] = capture_end
 
         # GetDIBits documents that its bitmap must not be selected into the DC.
         GDI32.SelectObject(mem_dc, old)
@@ -448,7 +463,9 @@ async def read_kugou_ui_sample():
         "ok": True,
         "positionMs": parsed["positionMs"],
         "durationMs": parsed["durationMs"],
-        "observedAt": started_at,
+        "observedAt": (capture_info["captureStartAt"] + capture_info["captureEndAt"]) // 2,
+        "captureStartAt": capture_info["captureStartAt"],
+        "captureEndAt": capture_info["captureEndAt"],
         "windowTitle": window["title"],
         "raw": parsed["raw"],
         "source": "kugou-window-ocr",

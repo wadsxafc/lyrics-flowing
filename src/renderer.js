@@ -5,10 +5,9 @@
   const DEFAULT_ACCENT = '#ffd66b';
   const DEFAULT_ACCENT_RGB = '255, 214, 107';
   const MAX_TOKENS = 7;
-  // KuGou's own lyrics are rendered continuously and arrive on screen slightly
-  // later than our discrete token entrance. Lead our timeline a little so the
-  // first visible word of a line still lands with the vocal.
-  const LYRIC_DISPLAY_LEAD_MS = 100;
+  // Start new line motion just before its cue. Word emphasis and paused
+  // seeking still use the actual playback timestamp, not this visual lead.
+  const LYRIC_ENTRANCE_LEAD_MS = 100;
   const COVER_PAN_LONG_PRESS_MS = 450;
   const COVER_PAN_MOVE_TOLERANCE = 6;
   const COVER_PAN_DEFAULT = 50;
@@ -30,8 +29,12 @@
     pendingLyrics: null,
     mode: 'boot', // boot | message | ready
     playing: false,
+    playbackRate: 1,
+    lyricAdvanceMs: 0,
     localPos: 0,
-    lastFramePerf: performance.now(),
+    localPosAt: performance.now(),
+    playerEvents: 0,
+    lyricEvents: 0,
     lineIndex: -2,
     lineMode: '',
     waiting: false,
@@ -41,10 +44,16 @@
     messagePrimary: '',
     messageSecondary: '',
     coverUrl: '',
+    coverKey: '',
+    coverVersion: '',
+    coverTrack: null,
+    coverFallback: false,
+    pendingCover: null,
     coverIndex: 0,
     coverToken: 0,
     coverPanX: COVER_PAN_DEFAULT,
     coverPanY: COVER_PAN_DEFAULT,
+    coverPanTouched: false,
     coverPress: null,
     paletteToken: 0,
     bootstrapped: false,
@@ -141,11 +150,13 @@
       for (const word of line.words) {
         const cps = Array.from(String(word.text == null ? '' : word.text));
         if (!cps.length) continue;
-        const weights = cps.map((c) => (/\s/u.test(c) ? 0.32 : 1));
+        // Spaces carry the visible word separation, not a slice of the
+        // sung cue. In real KRC the second word is often marked " word".
+        const weights = cps.map((c) => (/\s/u.test(c) ? 0 : 1));
         const totalWeight = weights.reduce((a, b) => a + b, 0) || 1;
-        const wStart = Math.max(0, Number(word.start) || 0);
-        const wEnd = Math.max(wStart + 30, Number(word.end) || 0);
-        const span = Math.max(30, wEnd - wStart);
+        const wStart = Number.isFinite(word.start) ? word.start : lineStart;
+        const wEnd = Number.isFinite(word.end) ? Math.max(wStart + 1, word.end) : wStart + 1;
+        const span = wEnd - wStart;
         let t = wStart;
         for (let i = 0; i < cps.length; i++) {
           const d = (span * weights[i]) / totalWeight;
@@ -178,7 +189,7 @@
     }
 
     for (const ch of chars) {
-      if (!(ch.end > ch.start)) ch.end = ch.start + 30;
+      if (isVisibleChar(ch.c) && !(ch.end > ch.start)) ch.end = ch.start + 1;
     }
     return chars;
   }
@@ -296,24 +307,10 @@
       }
     }
 
-    // Merge the shortest neighbours while there are too many tokens.
+    // Adjacent spans share a slot, never disappear. The cap comes from the
+    // seven physical positions in edge mode (five for status messages).
     const limit = Math.max(1, Math.min(MAX_TOKENS, Number(maxTokens) || MAX_TOKENS));
-    guard = 0;
-    while (spans.length > limit && guard++ < 20) {
-      let best = 0;
-      let bestScore = Infinity;
-      for (let i = 0; i < spans.length - 1; i++) {
-        const left = chars.slice(spans[i].start, spans[i].end).map((c) => c.c).join('');
-        const right = chars.slice(spans[i + 1].start, spans[i + 1].end).map((c) => c.c).join('');
-        const score = visibleCountOf(left + right) + (spans[i].end - spans[i].start + spans[i + 1].end - spans[i + 1].start) * 0.01;
-        if (score < bestScore) {
-          bestScore = score;
-          best = i;
-        }
-      }
-      spans[best].end = spans[best + 1].end;
-      spans.splice(best + 1, 1);
-    }
+    spans = window.lyricLayoutTools.groupSpans(spans, limit);
 
     const tokens = [];
     for (const span of spans) {
@@ -441,8 +438,8 @@
    */
   function layoutEdgeTokens(tokens, options) {
     if (!tokens.length) return [];
-    const W = Math.max(1, window.innerWidth);
-    const H = Math.max(1, window.innerHeight);
+    const W = Math.max(1, lyricsLayer.clientWidth || window.innerWidth);
+    const H = Math.max(1, lyricsLayer.clientHeight || window.innerHeight);
     const rng = options.rng;
     const base = clamp(Math.min(W * 0.075, H * 0.155), 26, 78) * (options.baseScale || 1);
     const topPad = Math.max(46, H * 0.095);
@@ -540,8 +537,8 @@
 
   function computeLayout(tokens, options) {
     if (!tokens.length) return [];
-    const W = Math.max(1, window.innerWidth);
-    const H = Math.max(1, window.innerHeight);
+    const W = Math.max(1, lyricsLayer.clientWidth || window.innerWidth);
+    const H = Math.max(1, lyricsLayer.clientHeight || window.innerHeight);
     const isMessage = !!options.message;
     const isEdge = !isMessage && options.lyricLayout === 'edge';
     const rng = mulberry32(
@@ -679,6 +676,7 @@
   // ---------------------------------------------------------------------------
   function retireTokens() {
     const list = ui.tokens;
+    if (ui.caption) { ui.caption.remove(); ui.caption = null; }
     ui.tokens = [];
     for (const tok of list) {
       if (!tok.el || !tok.el.isConnected) continue;
@@ -756,6 +754,29 @@
     setWaiting(ui.lineMode === 'waiting');
   }
 
+  function needsReadableCaption(tokens) {
+    // Normal lines keep the intended floating composition. For a dense line,
+    // use a wrapping caption rather than overlapping neighbouring words or
+    // shrinking it below a useful reading size. Use the final (clamped) font.
+    if (tokens.reduce((sum, t) => sum + t.visibleCount, 0) < 52) return false;
+    const width = lyricsLayer.clientWidth || window.innerWidth;
+    const height = lyricsLayer.clientHeight || window.innerHeight;
+    const boxes = [];
+    for (const t of tokens) {
+      if (t.fontPx < 14) return true;
+      const w = measureToken(t.text, t.fontPx, t.weight), h = t.fontPx * 1.16;
+      const angle = Math.abs(t.rot) * Math.PI / 180;
+      const dx = (w * Math.cos(angle) + h * Math.sin(angle)) / 2;
+      const dy = (h * Math.cos(angle) + w * Math.sin(angle)) / 2;
+      const b = {l:t.x-dx,r:t.x+dx,t:t.y-dy,b:t.y+dy};
+      if (b.l < 3 || b.r > width-3 || b.t < 3 || b.b > height-3) return true;
+      if (boxes.some(a => Math.min(b.r,a.r)-Math.max(b.l,a.l)>4 &&
+        Math.min(b.b,a.b)-Math.max(b.t,a.t)>Math.min(8,h*0.33))) return true;
+      boxes.push(b);
+    }
+    return false;
+  }
+
   function renderLine(lineIndex, line, lineMode, options = {}) {
     const instant = !!options.instant;
     retireTokens();
@@ -783,10 +804,17 @@
       message: false,
       lyricLayout: ui.lyricLayout,
     });
+    let container = lyricsLayer;
+    if (needsReadableCaption(laidOut)) {
+      ui.caption = document.createElement('div');
+      ui.caption.className = 'compact-lyric';
+      lyricsLayer.appendChild(ui.caption);
+      container = ui.caption;
+    }
     for (const token of laidOut) {
       const built = makeTokenElement(token, 0, instant);
       ui.tokens.push(built);
-      lyricsLayer.appendChild(built.el);
+      container.appendChild(built.el);
     }
     updateKaraoke(lyricPosition(), true);
   }
@@ -826,8 +854,8 @@
       sub.className = 'message-sub';
       if (instant) sub.classList.add('is-instant');
       sub.textContent = secondary;
-      const W = window.innerWidth;
-      const H = window.innerHeight;
+      const W = lyricsLayer.clientWidth || window.innerWidth;
+      const H = lyricsLayer.clientHeight || window.innerHeight;
       sub.style.setProperty('--sub-y', `${(H * 0.77).toFixed(1)}px`);
       sub.style.setProperty('--sub-fs', `${clamp(Math.min(W * 0.023, H * 0.034), 14, 24).toFixed(1)}px`);
       lyricsLayer.appendChild(sub);
@@ -842,16 +870,21 @@
   }
 
   function activeLineIndexAt(position) {
-    let active = -1;
-    for (let i = 0; i < ui.lines.length; i++) {
-      if (ui.lines[i].start <= position) active = i;
-      else break;
-    }
-    return active;
+    return window.lyricLayoutTools.activeIndex(ui.lines, position);
+  }
+
+  function playerPosition(now = performance.now()) {
+    const elapsed = ui.playing ? Math.max(0, now - ui.localPosAt) * ui.playbackRate : 0;
+    return window.lyricLayoutTools.playbackPositionWithinTrack(ui.player, ui.localPos + elapsed);
   }
 
   function lyricPosition() {
-    return ui.localPos + LYRIC_DISPLAY_LEAD_MS;
+    return playerPosition() + ui.lyricAdvanceMs;
+  }
+
+  function displayedLineAt(position, instant = false) {
+    const lead = ui.playing && !instant ? LYRIC_ENTRANCE_LEAD_MS * ui.playbackRate : 0;
+    return activeLineIndexAt(position + lead);
   }
 
   function tokenProgressAt(token, position) {
@@ -887,12 +920,21 @@
         if (!tok.active) {
           tok.active = true;
           tok.el.classList.add('is-active');
+          if (ui.caption) {
+            const box = ui.caption, top = tok.el.offsetTop, bottom = top + tok.el.offsetHeight;
+            if (top < box.scrollTop || bottom > box.scrollTop + box.clientHeight)
+              box.scrollTop = Math.max(0, top - box.clientHeight * 0.25);
+          }
         }
         // KRC carries a separate timestamp for every word/character. Use those
         // cues instead of one linear sweep across the whole token, so the colour
         // arrives on the exact syllable (including pauses inside a token).
         const p = tokenProgressAt(tok, position);
-        tok.textEl.style.setProperty('--p', `${(p * 100).toFixed(2)}%`);
+        const progress = `${(p * 100).toFixed(2)}%`;
+        if (progress !== tok.lastProgress) {
+          tok.textEl.style.setProperty('--p', progress);
+          tok.lastProgress = progress;
+        }
       } else {
         if (tok.active) {
           tok.active = false;
@@ -903,15 +945,15 @@
     // With a stale/no active token, 'is-waiting' must not remain during play.
   }
 
-  function syncLyricsToPosition() {
+  function syncLyricsToPosition(instant = false) {
     if (ui.mode !== 'ready' || !ui.lines.length) return;
     const position = lyricPosition();
-    const active = activeLineIndexAt(position);
+    const active = displayedLineAt(position, instant);
     const display = active >= 0 ? active : 0;
     const mode = active >= 0 ? 'active' : 'waiting';
-    if (display !== ui.lineIndex) {
+    if (instant || display !== ui.lineIndex) {
       const line = ui.lines[display];
-      if (line) renderLine(display, line, mode, { instant: false });
+      if (line) renderLine(display, line, mode, { instant });
       return;
     }
     if (mode !== ui.lineMode) {
@@ -932,88 +974,93 @@
     }
   }
 
-  function handlePlayer(nextPlayer, options = {}) {
+  function trackOrder(a, b) {
+    return Number.isSafeInteger(a?.trackRevision) && Number.isSafeInteger(b?.trackRevision)
+      ? Math.sign(a.trackRevision - b.trackRevision) : 0;
+  }
+
+  function sameTrack(a, b) {
+    return !!a && !!b && a.songKey === b.songKey && trackOrder(a, b) === 0;
+  }
+
+  function handlePlayer(nextPlayer) {
     if (!nextPlayer) return;
     const prev = ui.player;
+    if (trackOrder(nextPlayer, prev) < 0) return;
     const now = performance.now();
-    const newSong = !prev || prev.songKey !== nextPlayer.songKey;
-
-    if (nextPlayer.coverDataUrl) {
-      setCoverImage(nextPlayer.coverDataUrl);
-    } else if (nextPlayer.hasCover === false) {
-      hideCover();
-    }
-
-    ui.player = nextPlayer;
-    ui.playing = nextPlayer.status === 'playing';
+    const newSong = !sameTrack(prev, nextPlayer);
+    if (!newSong && ((Number.isSafeInteger(nextPlayer.positionRevision) &&
+        Number.isSafeInteger(prev.positionRevision) &&
+        nextPlayer.positionRevision < prev.positionRevision) ||
+        nextPlayer.positionSampledAt < prev.positionSampledAt)) return;
+    const position = window.lyricLayoutTools.snapshotPosition(nextPlayer);
+    const predicted = playerPosition(now);
+    const drift = position - predicted;
+    const playing = nextPlayer.status === 'playing';
+    const hardSeek = !newSong && (Math.abs(drift) > 280 ||
+      (Number.isSafeInteger(nextPlayer.positionRevision) &&
+       nextPlayer.positionRevision !== prev.positionRevision));
 
     if (newSong) {
-      ui.localPos = Number(nextPlayer.positionMs) || 0;
+      cancelCoverPress();
+      saveCoverPanToMain();
+    }
+    applyCoverState(nextPlayer);
+    const previousRate = ui.playbackRate;
+    const previousAdvance = ui.lyricAdvanceMs;
+    ui.player = nextPlayer;
+    ui.playing = playing;
+    ui.playbackRate = window.lyricLayoutTools.playbackRate(nextPlayer.playbackRate);
+    ui.lyricAdvanceMs = clamp(Number(nextPlayer.lyricAdvanceMs) || 0,-2000,2000);
+    ui.localPosAt = now;
+
+    if (newSong || hardSeek || prev.status !== nextPlayer.status || ui.playbackRate !== previousRate || !playing) {
+      ui.localPos = position;
+    } else {
+      ui.localPos = predicted + (Math.abs(drift) > 10 ? drift * 0.55 : 0);
+    }
+    if (newSong) {
       ui.lineIndex = -2;
       ui.lineMode = '';
       ui.lines = [];
-      if (nextPlayer.songKey && nextPlayer.songKey !== ui.lyricsForSong) {
-        ui.lyricsForSong = '';
-      }
-      if (!nextPlayer.songKey) {
-        ui.lyricsForSong = '';
-      }
-    } else if (prev.status !== nextPlayer.status) {
-      ui.localPos = Number(nextPlayer.positionMs) || 0;
-    } else if (nextPlayer.status === 'playing') {
-      const drift = (Number(nextPlayer.positionMs) || 0) - ui.localPos;
-      if (Math.abs(drift) > 280) {
-        ui.localPos = Number(nextPlayer.positionMs) || 0;
-      } else if (Math.abs(drift) > 10) {
-        ui.localPos += drift * 0.55;
-      }
-    } else {
-      ui.localPos = Number(nextPlayer.positionMs) || 0;
+      ui.lyricsForSong = '';
     }
 
     document.body.classList.toggle('is-idle', nextPlayer.status === 'idle');
-    document.body.classList.toggle('is-playing', nextPlayer.status === 'playing');
+    document.body.classList.toggle('is-playing', playing);
     document.body.classList.toggle('is-paused', nextPlayer.status === 'paused');
 
     if (nextPlayer.status === 'idle') {
-      ui.pendingLyrics = null;
+      if (trackOrder(ui.pendingLyrics, nextPlayer) <= 0) ui.pendingLyrics = null;
       showIdleMessage(nextPlayer);
       return;
     }
 
     if (newSong) {
-      if (ui.pendingLyrics && ui.pendingLyrics.songKey === nextPlayer.songKey) {
-        const pending = ui.pendingLyrics;
-        applyLyricsEvent(pending, { fromPending: true });
-      } else if (ui.lyricsForSong !== nextPlayer.songKey) {
+      if (sameTrack(ui.pendingLyrics, nextPlayer)) {
+        applyLyricsEvent(ui.pendingLyrics);
+      } else {
+        if (trackOrder(ui.pendingLyrics, nextPlayer) < 0) ui.pendingLyrics = null;
         showMessage('正在寻找歌词', '');
       }
     }
 
-    // A queued lyrics event for this song can be consumed now that the player
-    // metadata is known.
-    if (ui.pendingLyrics && ui.pendingLyrics.songKey && ui.pendingLyrics.songKey === nextPlayer.songKey) {
-      const pending = ui.pendingLyrics;
-      applyLyricsEvent(pending, { fromPending: true });
-    }
-
     if (ui.mode === 'ready' && nextPlayer.songKey === ui.lyricsForSong) {
-      syncLyricsToPosition();
+      syncLyricsToPosition(hardSeek || previousAdvance !== ui.lyricAdvanceMs);
     }
   }
 
-  function applyLyricsEvent(lyrics, options = {}) {
+  function applyLyricsEvent(lyrics) {
     if (!lyrics) return;
     const player = ui.player;
     ui.lyrics = lyrics;
-    ui.pendingLyrics = null;
+    if (trackOrder(ui.pendingLyrics, lyrics) <= 0) ui.pendingLyrics = null;
 
     if (lyrics.status === 'ready' && lyrics.lines && lyrics.lines.length) {
       if (player && player.status === 'idle') return;
       if (player && player.songKey && lyrics.songKey !== player.songKey) return;
       ui.lyricsForSong = lyrics.songKey;
       ui.lines = lyrics.lines;
-      ui.localPos = ui.localPos || 0;
       ui.lineIndex = -2;
       retireTokens();
       removeMessageSub();
@@ -1059,26 +1106,17 @@
   function handleLyrics(nextLyrics) {
     if (!nextLyrics) return;
     const player = ui.player;
-    if (!player) {
-      if (nextLyrics.songKey) ui.pendingLyrics = nextLyrics;
-      else if (nextLyrics.status === 'idle') {
-        // Nothing to show until the player arrives.
+    const order = trackOrder(nextLyrics, player);
+    if (order < 0) return;
+    if (!player || order > 0 || (nextLyrics.songKey && !sameTrack(nextLyrics, player))) {
+      // The main process may have already started the next song's lyric fetch,
+      // before publishing its player state. Keep that event, not an older one.
+      if (nextLyrics.songKey && trackOrder(nextLyrics, ui.pendingLyrics) >= 0) {
+        ui.pendingLyrics = nextLyrics;
       }
       return;
     }
-    if (player.songKey && nextLyrics.songKey && nextLyrics.songKey !== player.songKey) {
-      ui.pendingLyrics = nextLyrics;
-      return;
-    }
-    if (player.songKey && !nextLyrics.songKey) {
-      // An idle/stale lyrics event from the previous song. The player state is
-      // authoritative until its matching event arrives.
-      return;
-    }
-    if (!player.songKey && nextLyrics.songKey) {
-      ui.pendingLyrics = nextLyrics;
-      return;
-    }
+    if (player.songKey && !nextLyrics.songKey) return;
     applyLyricsEvent(nextLyrics);
   }
 
@@ -1097,6 +1135,31 @@
     ui.coverPanX = clamp(Number.isFinite(nextX) ? nextX : COVER_PAN_DEFAULT, 0, 100);
     ui.coverPanY = clamp(Number.isFinite(nextY) ? nextY : COVER_PAN_DEFAULT, 0, 100);
     applyCoverPan();
+  }
+
+  function savedCoverPan(pan) {
+    if (!pan || typeof pan !== 'object') return null;
+    const x = Number(pan.x);
+    const y = Number(pan.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    return { x: clamp(x, 0, 100), y: clamp(y, 0, 100) };
+  }
+
+  function setCoverIdentity(key, x, y, touched) {
+    ui.coverKey = String(key || '');
+    ui.coverPanX = clamp(Number.isFinite(Number(x)) ? Number(x) : COVER_PAN_DEFAULT, 0, 100);
+    ui.coverPanY = clamp(Number.isFinite(Number(y)) ? Number(y) : COVER_PAN_DEFAULT, 0, 100);
+    ui.coverPanTouched = !!touched;
+    applyCoverPan();
+  }
+
+  function saveCoverPanToMain() {
+    if (!ui.coverKey || !ui.coverPanTouched) return false;
+    const api = window.lyricWindow;
+    if (!api || typeof api.setCoverPan !== 'function') return false;
+    api.setCoverPan(ui.coverKey, ui.coverPanX, ui.coverPanY);
+    ui.coverPanTouched = false;
+    return true;
   }
 
   function coverPanOverflow() {
@@ -1143,7 +1206,11 @@
     if (event.button !== 0 || event.isPrimary === false) return;
     if (event.pointerType && event.pointerType !== 'mouse') return;
     if (event.target && event.target.closest && event.target.closest('.window-drag')) return;
-    if (ui.coverPress) cancelCoverPress();
+    if (ui.pendingCover || (ui.coverFallback && ui.player?.songKey)) return;
+    if (ui.coverPress) {
+      cancelCoverPress();
+      saveCoverPanToMain();
+    }
 
     const press = {
       pointerId: event.pointerId,
@@ -1197,11 +1264,14 @@
     const nextX =
       press.overflow.x > 0
         ? clamp(press.startPanX - (dx / press.overflow.x) * 100, 0, 100)
-        : COVER_PAN_DEFAULT;
+        : press.startPanX;
     const nextY =
       press.overflow.y > 0
         ? clamp(press.startPanY - (dy / press.overflow.y) * 100, 0, 100)
-        : COVER_PAN_DEFAULT;
+        : press.startPanY;
+    if (Math.abs(nextX - ui.coverPanX) > 0.001 || Math.abs(nextY - ui.coverPanY) > 0.001) {
+      ui.coverPanTouched = true;
+    }
     setCoverPan(nextX, nextY);
   }
 
@@ -1209,17 +1279,91 @@
     const press = ui.coverPress;
     if (!press || (event && event.pointerId !== press.pointerId)) return;
     cancelCoverPress();
+    saveCoverPanToMain();
   }
 
-  function setCoverImage(dataUrl) {
-    if (!dataUrl || dataUrl === ui.coverUrl) return;
+  function applyCoverState(player) {
+    if (player.hasCover === false) {
+      if (ui.coverUrl || ui.pendingCover) hideCover();
+      return;
+    }
+    const key = typeof player.coverKey === 'string' ? player.coverKey : '';
+    const version = typeof player.coverVersion === 'string' ? player.coverVersion : '';
+    const fallback = !!player.coverIsFallback;
+    const imageTrack = fallback ? null : {songKey:player.songKey, trackRevision:player.trackRevision};
+    const keep = sameTrack(imageTrack, ui.coverTrack) && !ui.coverFallback &&
+      (!key || !ui.coverKey || key === ui.coverKey || !ui.coverKey.startsWith('art:'));
+    const meta = {key, version, pan:player.coverPan, fallback, track:imageTrack, preserveCurrentPan:keep};
+    const loading = ui.pendingCover;
+
+    // A newer envelope can provide the canonical key before the image decodes.
+    // It describes the pending bytes, not the older image still on screen.
+    if (loading && version === loading.meta.version &&
+        (!player.coverDataUrl || player.coverDataUrl === loading.url)) {
+      loading.meta = meta;
+      return;
+    }
+    if (player.coverDataUrl && player.coverDataUrl !== ui.coverUrl) {
+      setCoverImage(player.coverDataUrl, meta);
+      return;
+    }
+    if (player.coverDataUrl === ui.coverUrl || !version || version === ui.coverVersion) {
+      if (loading) {
+        ui.coverToken++;
+        ui.pendingCover = null;
+      }
+      ui.coverVersion = version;
+      ui.coverTrack = imageTrack;
+      ui.coverFallback = fallback;
+      if (key && key !== ui.coverKey) switchCoverIdentity(key, meta.pan, keep);
+    }
+  }
+
+  function setCoverImage(dataUrl, meta) {
+    if (!dataUrl || dataUrl === ui.coverUrl) return false;
+    cancelCoverPress();
+    saveCoverPanToMain();
     const nextIndex = 1 - ui.coverIndex;
     const next = coverImgs[nextIndex];
     const current = coverImgs[ui.coverIndex];
     const token = ++ui.coverToken;
+    const pending = {url:dataUrl,meta};
+    ui.pendingCover = pending;
     next.onload = () => {
-      if (token !== ui.coverToken) return;
-      resetCoverPan();
+      if (token !== ui.coverToken || pending !== ui.pendingCover) return;
+      ui.pendingCover = null;
+      const selected = pending.meta;
+      const oldKey = ui.coverKey;
+      const oldX = ui.coverPanX;
+      const oldY = ui.coverPanY;
+      const oldTouched = ui.coverPanTouched;
+      // The previous artwork is being replaced; make sure its current crop is
+      // stored under its own identity before switching to the new image.
+      saveCoverPanToMain();
+      const nextKey = String(selected.key || '');
+      const sameKey = !!nextKey && nextKey === oldKey;
+      const saved = savedCoverPan(selected.pan);
+      let x = COVER_PAN_DEFAULT;
+      let y = COVER_PAN_DEFAULT;
+      let touched = false;
+      if (sameKey) {
+        // Refreshes carry a snapshot of disk state. The displayed, possibly
+        // freshly dragged crop wins when the underlying artwork is the same.
+        x = oldX;
+        y = oldY;
+      } else if (saved) {
+        x = saved.x;
+        y = saved.y;
+      } else if (selected.preserveCurrentPan) {
+        x = oldX;
+        y = oldY;
+        touched = oldTouched || x !== COVER_PAN_DEFAULT || y !== COVER_PAN_DEFAULT;
+      }
+      setCoverIdentity(nextKey, x, y, touched);
+      ui.coverVersion = selected.version;
+      ui.coverTrack = selected.track;
+      ui.coverFallback = selected.fallback;
+      if (touched) saveCoverPanToMain();
       next.classList.add('is-visible');
       current.classList.remove('is-visible');
       ui.coverIndex = nextIndex;
@@ -1229,16 +1373,48 @@
     };
     next.onerror = () => {
       if (token === ui.coverToken) {
-        ui.coverUrl = '';
+        ui.pendingCover = null;
         next.removeAttribute('src');
       }
     };
     next.src = dataUrl;
+    return true;
+  }
+
+  function switchCoverIdentity(key, pan, preserveCurrentPan) {
+    const oldKey = ui.coverKey;
+    if (!key || key === oldKey) return;
+    const oldX = ui.coverPanX;
+    const oldY = ui.coverPanY;
+    const oldTouched = ui.coverPanTouched;
+    saveCoverPanToMain();
+    const saved = savedCoverPan(pan);
+    let x = COVER_PAN_DEFAULT;
+    let y = COVER_PAN_DEFAULT;
+    let touched = false;
+    if (saved) {
+      x = saved.x;
+      y = saved.y;
+    } else if (preserveCurrentPan) {
+      x = oldX;
+      y = oldY;
+      touched =
+        oldTouched || x !== COVER_PAN_DEFAULT || y !== COVER_PAN_DEFAULT;
+    }
+    setCoverIdentity(key, x, y, touched);
+    if (touched) saveCoverPanToMain();
   }
 
   function hideCover() {
+    saveCoverPanToMain();
     ui.coverToken++;
+    ui.pendingCover = null;
     ui.coverUrl = '';
+    ui.coverKey = '';
+    ui.coverVersion = '';
+    ui.coverTrack = null;
+    ui.coverFallback = false;
+    ui.coverPanTouched = false;
     coverImgs.forEach((img) => img.classList.remove('is-visible'));
     resetCoverPan();
     document.body.classList.add('no-cover');
@@ -1384,11 +1560,10 @@
   // ---------------------------------------------------------------------------
   // Animation loop and resizing
   // ---------------------------------------------------------------------------
-  function frame(now) {
-    const dt = clamp(now - ui.lastFramePerf, 0, 500);
-    ui.lastFramePerf = now;
-    if (ui.playing) ui.localPos += dt;
-    if (ui.mode === 'ready') syncLyricsToPosition();
+  function frame() {
+    // Each frame projects from the latest anchor. The first frame after a
+    // pause, background scheduling or seek must not replay the previous delta.
+    if (ui.playing && ui.mode === 'ready') syncLyricsToPosition();
     requestAnimationFrame(frame);
   }
 
@@ -1399,7 +1574,7 @@
     if (!readyFonts) return;
     if (ui.mode === 'ready' && ui.lines && ui.lines.length) {
       const position = lyricPosition();
-      const active = activeLineIndexAt(position);
+      const active = displayedLineAt(position);
       const display = active >= 0 ? active : 0;
       const mode = active >= 0 ? 'active' : 'waiting';
       const line = ui.lines[display];
@@ -1436,7 +1611,7 @@
   function lyricsEquivalent(current, next) {
     if (current === next) return true;
     if (!current || !next) return false;
-    if (current.songKey !== next.songKey || current.status !== next.status) return false;
+    if (!sameTrack(current, next) || current.status !== next.status || current.source !== next.source) return false;
     if ((current.message || '') !== (next.message || '')) return false;
     const a = current.lines || [];
     const b = next.lines || [];
@@ -1449,17 +1624,18 @@
     );
   }
 
-  function applyBootState(boot) {
+  function applyBootState(boot, from) {
     if (!boot) return;
     if (boot.settings) applySettings(boot.settings);
     if (boot.window) applyWindowState(boot.window);
-    if (boot.player) handlePlayer(boot.player);
+    // Focus can request a snapshot just before the stream delivers new data.
+    // A late reply may fill a gap, but must never rewind that stream.
+    if (boot.player && from.player === ui.playerEvents) handlePlayer(boot.player);
     // Do not rebuild the same lyrics on every focus; that would replay the
     // line's entrance animation. Only apply them when they actually differ,
     // and never replace loaded lyrics for this song with a stale loading state.
-    if (boot.lyrics) {
-      const sameSong = !!(ui.lyrics && boot.lyrics.songKey &&
-        ui.lyrics.songKey === boot.lyrics.songKey);
+    if (boot.lyrics && from.lyrics === ui.lyricEvents) {
+      const sameSong = sameTrack(ui.lyrics, boot.lyrics);
       const staleLoading = sameSong && ui.lyrics.status === 'ready' && boot.lyrics.status !== 'ready';
       if (!staleLoading && !lyricsEquivalent(ui.lyrics, boot.lyrics)) {
         handleLyrics(boot.lyrics);
@@ -1467,15 +1643,17 @@
     }
   }
 
-  function refreshFromMain() {
-    if (!ui.bootstrapped || !window.lyricWindow) return;
+  function requestCurrentState() {
+    if (!window.lyricWindow) return;
     if (typeof window.lyricWindow.getInitialState !== 'function') return;
     const seq = ++ui.refreshSeq;
+    const from = { player: ui.playerEvents, lyrics: ui.lyricEvents };
     window.lyricWindow
       .getInitialState()
       .then((boot) => {
         if (!boot || seq !== ui.refreshSeq) return;
-        applyBootState(boot);
+        ui.bootstrapped = true;
+        applyBootState(boot, from);
       })
       .catch(() => {});
   }
@@ -1489,21 +1667,22 @@
 
   function wireIpc() {
     if (!window.lyricWindow) return;
-    window.lyricWindow.onPlayer(handlePlayer);
-    window.lyricWindow.onLyrics(handleLyrics);
+    window.lyricWindow.onPlayer((state) => { ui.playerEvents += 1; handlePlayer(state); });
+    window.lyricWindow.onLyrics((state) => { ui.lyricEvents += 1; handleLyrics(state); });
+    if (typeof window.lyricWindow.onPlaybackSnapshot === 'function') {
+      window.lyricWindow.onPlaybackSnapshot((snapshot) => {
+        const from = { player: ++ui.playerEvents, lyrics: ++ui.lyricEvents };
+        ui.bootstrapped = true;
+        applyBootState(snapshot, from);
+      });
+    }
     if (typeof window.lyricWindow.onSettings === 'function') {
       window.lyricWindow.onSettings(applySettings);
     }
     if (typeof window.lyricWindow.onWindowState === 'function') {
       window.lyricWindow.onWindowState(applyWindowState);
     }
-    window.lyricWindow
-      .getInitialState()
-      .then((boot) => {
-        ui.bootstrapped = true;
-        applyBootState(boot);
-      })
-      .catch(() => {});
+    requestCurrentState();
   }
 
   function init() {
@@ -1518,14 +1697,15 @@
       // Clicking an inactive window is a focus gesture, not a layout toggle.
       if (!ui.windowActive) ui.ignoreLayoutClickUntil = performance.now() + 280;
       ui.windowActive = true;
-      refreshFromMain();
+      if (ui.bootstrapped) requestCurrentState();
     });
     window.addEventListener('blur', () => {
       ui.windowActive = false;
       cancelCoverPress();
+      saveCoverPanToMain();
     });
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) refreshFromMain();
+      if (!document.hidden && ui.bootstrapped) requestCurrentState();
     });
     appEl.addEventListener('pointerdown', onCoverPointerDown);
     appEl.addEventListener('lostpointercapture', finishCoverPress);

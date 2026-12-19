@@ -143,6 +143,7 @@ body.is-paused .cover-img {
   filter: brightness(calc(var(--cover-brightness) - 0.10)) saturate(0.88) contrast(1.03) blur(var(--cover-blur));
 }
 
+body.is-paused .token-float,
 body.is-cover-panning .cover-img {
   animation-play-state: paused;
 }
@@ -243,12 +244,31 @@ body.is-idle .lyrics-layer {
   /* Extend the clip vertically past the line box so descenders (g/y/q) are
      painted, while the horizontal edge still sweeps with --p. */
   clip-path: inset(-0.5em calc(100% - var(--p, 0%)) -0.5em 0);
-  transition: opacity 0.34s ease;
+  transition: opacity 0.08s ease-out;
 }
 
 .token.is-active .txt.fill {
   opacity: 1;
 }
+
+/* A readable fallback only for a line that cannot fit as scattered words. */
+.compact-lyric {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  box-sizing: border-box; width: min(89%, 64rem); max-height: 75%; overflow: auto;
+  padding: .2em .1em; scrollbar-width: none; text-align: center;
+  font-size: clamp(17px, 3.4vw, 26px); line-height: 1.55; font-weight: 620;
+}
+body[data-lyric-layout="edge"] .compact-lyric {
+  top: auto; bottom: 8%; transform: translateX(-50%);
+}
+.compact-lyric .token {
+  position: static; display: inline-block; vertical-align: baseline; max-width: 100%;
+  margin: 0 .18em; opacity: 1; transform: none; animation: none;
+  font: inherit; white-space: normal;
+}
+.compact-lyric .token-float, .compact-lyric .token-text,
+.compact-lyric .token.is-active .token-text { transform: none; animation-name: none; max-width: 100%; }
+.compact-lyric .txt { white-space: normal; overflow-wrap: anywhere; }
 
 /* Status / idle typography. Still the same lyric layer and the same token system. */
 .message-sub {
@@ -284,11 +304,11 @@ body.is-idle .lyrics-layer {
    -------------------------------------------------------------------------- */
 @keyframes token-in {
   0% {
-    opacity: 0;
+    opacity: 0.55;
     transform: translate(calc(-50% + var(--dx, 0px)), calc(-50% + var(--dy, 26px))) scale(0.78)
       rotate(calc(var(--rot, 0deg) + var(--spin, 8deg)));
   }
-  34% {
+  14% {
     opacity: 1;
   }
   100% {
