@@ -1,0 +1,27 @@
+name: Isolated Windows Shell receipt diagnostic
+on:
+  push:
+    branches: ['candidate/windows-shell-probe']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Fetch the pinned public v1.0.14 Setup for disposable Windows
+        shell: pwsh
+        run: |
+          $setup = Join-Path $env:RUNNER_TEMP 'FloatingLyrics-1.0.14-win64-Setup.exe'
+          & curl.exe --fail --silent --show-error --proto '=https' --proto-redir '=https' --location --max-redirs 3 --max-time 120 --max-filesize 102000000 --output $setup 'https://github.com/wadsxafc/lyrics-flowing/releases/download/v1.0.14/FloatingLyrics-1.0.14-win64-Setup.exe'
+          if ($LASTEXITCODE -or (Get-Item $setup).Length -ne 101679664 -or (Get-FileHash $setup).Hash -ine '4261a9f6ccfa1ebd5d2f350c87b306c5e42e52a89c14f547abaa1b1871e2e1e0') { throw 'The pinned released Setup could not be verified.' }
+      - name: Record ordinary Windows Shell stages under a fresh standard account
+        shell: pwsh
+        run: |
+          & ./tools/setup/probe_windows_shell.ps1 -Setup (Join-Path $env:RUNNER_TEMP 'FloatingLyrics-1.0.14-win64-Setup.exe')
