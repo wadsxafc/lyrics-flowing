@@ -33,7 +33,7 @@ const { spawn } = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const lyricsApi = require('./lyrics.js');
 const coverPositions = require('./cover-positions.js');
-const {fastTarget,continuousClock,verifyTarget,sameFrame,VERIFY_MAX_AGE_MS} = require('./ocr-fast-reconcile');
+const {fastTarget,continuousClock,phaseFrameClock,verifyTarget,sameFrame,VERIFY_MAX_AGE_MS} = require('./ocr-fast-reconcile');
 
 const TICK_MS = 250;
 const OCR_FAST_DELIVERY_MS = 25;
@@ -302,6 +302,62 @@ function sharedOcrPhase(samples) {
   const low = Math.max(...samples.map(sample => sample.low));
   const high = Math.min(...samples.map(sample => sample.high));
   return low <= high ? {low, high} : null;
+}
+
+/**
+ * A natural displayed one-second edge lies between the final real capture of
+ * the older value and the first real capture of the next value. These are
+ * worker monotonic timestamps: redraw latency is not transport audio latency.
+ * Reuse the original phase intersection/guard, but take only tightly bracketed
+ * consecutive second edges and make a small clock adjustment, never a seek.
+ */
+class UiVisiblePhase {
+  constructor() { this.reset(); }
+
+  reset() { this.key=null; this.edges=[]; }
+
+  observe(sample, {now,rate=1,playing=false,smtcCurrent=false,clockPosition=0,key}={}) {
+    if (!playing || smtcCurrent || !key || !playableRate(rate)) {
+      this.reset();
+      return null;
+    }
+    if (key!==this.key) { this.reset(); this.key=key; }
+    const e=sample?.phaseEdge;
+    const p=sample?.positionMs;
+    if (sample?.stage!=='digits' || !Number.isSafeInteger(p) || p<1000 || p%UI_CLOCK_STEP_MS ||
+        !e || e.previousPositionMs+UI_CLOCK_STEP_MS!==p) {
+      if (Number.isFinite(p) && p!==this.edges.at(-1)?.position) this.edges=[];
+      return null;
+    }
+    const a=e.previousStartMonoMs,b=e.previousEndMonoMs,c=e.startMonoMs,d=e.endMonoMs;
+    const stamp=sample.captureStartAt, capEnd=sample.captureEndAt;
+    if (![a,b,c,d,stamp,capEnd,now,clockPosition].every(Number.isFinite) ||
+        a<0 || a>b || b>c || c>d || d-a>135 || b-a>90 || d-c>90 ||
+        stamp>now+UI_PHASE_GUARD_MS || now-stamp>450 ||
+        Math.abs((capEnd-stamp)-(d-c))>20) {
+      this.edges=[];
+      return null;
+    }
+    const offset=stamp-c;
+    const mid=(a+d)/2;
+    const edge={position:p,rate,offset,mid,bracketMs:d-a,
+      low:p-(d+offset+UI_PHASE_GUARD_MS)*rate,
+      high:p-(a+offset-UI_PHASE_GUARD_MS)*rate};
+    const last=this.edges.at(-1);
+    if (last && p===last.position) return null; // no reused frame counts as a second edge
+    if (last && (p!==last.position+UI_CLOCK_STEP_MS || mid<=last.mid || rate!==last.rate ||
+        Math.abs(offset-last.offset)>15 || Math.abs((mid-last.mid)-UI_CLOCK_STEP_MS/rate)>160)) this.edges=[];
+    this.edges=[...this.edges,edge].slice(-3);
+    if (this.edges.length<2) return null;
+    const bounds=sharedOcrPhase(this.edges);
+    if (!bounds) { this.edges=[edge]; return null; }
+    const phase=clockPosition-now*rate;
+    if (phase>=bounds.low-12 && phase<=bounds.high+12) return null;
+    const difference=(bounds.low+bounds.high)/2-phase;
+    if (Math.abs(difference)>720) { this.edges=[]; return null; }
+    const deltaMs=Math.max(-120,Math.min(120,difference));
+    return {positionMs:clockPosition+deltaMs,deltaMs,bracketMs:edge.bracketMs};
+  }
 }
 
 class UiTimeSync {
@@ -794,6 +850,7 @@ class PlayerService extends EventEmitter {
 
     this.iniSync = new IniCheckpointSync();
     this.uiSync = new UiTimeSync();
+    this.uiVisiblePhase = new UiVisiblePhase();
     this.uiEverHadTrack = false;
     this.uiSettleUntil = 0;
     this.uiSourceLogged = '';
@@ -1199,6 +1256,7 @@ class PlayerService extends EventEmitter {
       this.uiFastSeen=sample.generation;
       const context=this._uiEvidenceContext(now);
       if (this.bridgeReady && fastTarget(sample,context)!==null) {
+        this.uiVisiblePhase.reset();
         this.uiPendingFast=null;
         this.uiLastFast=sample;
         this.uiGeneration=sample.generation;
@@ -1214,6 +1272,13 @@ class PlayerService extends EventEmitter {
           this.uiSync.lastGoodAt=Math.max(this.uiSync.lastGoodAt,sample.observedAt);
           this.iniSync.clearPendingSeek();
         } else if (!this.uiPendingFast && sample.stage==='fast') this.uiLastFast=sample;
+        if (this.bridgeReady && phaseFrameClock(sample,context)) {
+          const nudge=this.uiVisiblePhase.observe(sample,{
+            now,rate:this.clock.rate,playing:this.rawStatus==='playing',smtcCurrent:this._hasCurrentSmtc(now),
+            clockPosition:this.clock.positionAt(now),key:this._uiTransactionKey()+'|'+this.uiSurface,
+          });
+          if (nudge) this.clock.sync(nudge.positionMs,now,true);
+        } else if (sample.stage==='digits') this.uiVisiblePhase.reset();
       }
     }
     if (!this.uiVerifier) return;
@@ -2020,6 +2085,7 @@ module.exports = {
   PlaybackClock,
   IniCheckpointSync,
   UiTimeSync,
+  UiVisiblePhase,
   KugouIniReader,
   LyricsDiskCache,
   makeSongKey,

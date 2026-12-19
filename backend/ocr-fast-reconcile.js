@@ -55,6 +55,11 @@ function continuousClock(sample, state) {
   return local>=range.low-FAST_MARGIN_MS && local<range.high+FAST_MARGIN_MS;
 }
 
+function phaseFrameClock(sample,state) {
+  return sample?.stage==='digits' && sample.recognizer==='digits-roi' &&
+    currentClock(sample,state,450);
+}
+
 function verifyTarget(initial, check, state) {
   if (check?.stage!=='verify' || check.verifiedClock!==true ||
       !['windows-roi','windows-full'].includes(check.recognizer) ||
@@ -71,4 +76,4 @@ function verifyTarget(initial, check, state) {
     matchesLocal:local>=b.low-FAST_MARGIN_MS && local<b.high+FAST_MARGIN_MS};
 }
 
-module.exports={fastTarget,continuousClock,verifyTarget,sameFrame,VERIFY_MAX_AGE_MS};
+module.exports={fastTarget,continuousClock,phaseFrameClock,verifyTarget,sameFrame,VERIFY_MAX_AGE_MS};
