@@ -10,7 +10,9 @@ const {test}=require('node:test');
 const {LocalLyricsStore}=require('../backend/local-lyrics');
 const {makeSongKey}=require('../backend/player');
 const root=path.resolve(__dirname,'..');
-const script=path.join(root,'tools/qa-fast-verify-ocr.py');
+const split=!!process.env.FICI_SPLIT_WORKER;
+const scenario=process.env.FICI_SPLIT_SCENARIO||'stable';
+const script=path.join(root,split?'tools/qa-split-ocr-wire.py':'tools/qa-fast-verify-ocr.py');
 const track={title:'Night Ferry',artist:'Offline Fixture',album:'Fixture'};
 const words=['The boat waits at a calm harbour','Red lantern crosses the last channel','Beyond the black lighthouse'];
 const squish=x=>x.replace(/\s+/gu,'');
@@ -91,8 +93,22 @@ test('real UI: genuine OCR protocol can show a provisional line first; same-tick
     // in the synthetic recognizer so it can demonstrate a visible provisional
     // frame under the new 25 ms file checks; it is not Windows latency.
     const delay=process.env.FICI_VERIFY_FIXTURE_DELAY ?? '.35';
-    const runOne=ocr(['--wire','--run',run,'--fast-file',fastPath,'--verify-file',verifyPath,'--delay',delay]);
+    const runOne=ocr(['--wire','--run',run,'--fast-file',fastPath,'--verify-file',verifyPath,'--delay',delay,
+      ...(split?['--state-file',arg('--state-file').replace('bridge-state-','ui-state-'),'--scenario',scenario]:[])]);
     const [phases]=await Promise.all([runOne,wait(words[1])]);
+    if(split && scenario==='rapid'){
+      await wait(words[0]);
+      const captured=await page.evaluate(()=>window.__fastVerifyQa);
+      assert.ok(captured.events.some(r=>r.position===61500 && r.provisional));
+      assert.ok(captured.events.some(r=>r.position===11500 && r.provisional));
+      assert.ok(phases.oldVerifyWasSuppressed && phases.captureDuringOldVerification>0);
+      const proof={actualConcurrentPythonAndElectron:true,rapidBecameVisible:true,
+        copiesDuringOldVerification:phases.captureDuringOldVerification,
+        acceptedStates:captured.events,packets:phases.packets};
+      if(process.env.FICI_FAST_REPORT) fs.writeFileSync(process.env.FICI_FAST_REPORT,JSON.stringify(proof,null,2)+'\n');
+      t.diagnostic('Actual split workers kept new capture active during prior OCR; the native lyric DOM followed both known jumps.');
+      return;
+    }
     assert.equal(phases.packets.length,2);
     assert.equal(phases.packets[1].packet.verifiedClock,true);
     await page.waitForFunction(s=>window.__fastVerifyQa.frames.some(f=>f.display===s),squish(words[1]),
@@ -117,7 +133,9 @@ test('real UI: genuine OCR protocol can show a provisional line first; same-tick
 
     function frame(generation,positionMs){
       const at=Date.now()-20;
-      return {ok:true,stage:'fast',uiRun:run,uiEpoch:11,generation,positionMs,durationMs:180000,
+      const uiSurface=phases.packets[0].packet.uiSurface;
+      return {ok:true,stage:'fast',uiRun:run,uiEpoch:11,generation:(split?1000:0)+generation,
+        ...(uiSurface?{uiSurface}:{}),positionMs,durationMs:180000,
         observedAt:at,captureStartAt:at-4,captureEndAt:at+4,recognizer:'digits-roi'};
     }
     function check(p,positionMs){return {...p,stage:'verify',positionMs,recognizer:'windows-roi',verifiedClock:true};}
@@ -164,6 +182,32 @@ test('real UI: genuine OCR protocol can show a provisional line first; same-tick
     assert.equal(final.current.position,2500);
     assert.ok(!final.events.some(e=>e.position===133500));
     report.stalePreviousJumpDidNotShow=true;
+
+    // A same-revision high-delay phase correction takes an earlier clock
+    // sample just across a lyric boundary. The native renderer must not
+    // show the old line, but a genuine later seek must still snap to it.
+    const base=await page.evaluate(async()=>(await window.lyricWindow.getInitialState()).player);
+    await app.evaluate(({BrowserWindow},p)=>BrowserWindow.getAllWindows()[0].webContents.send(
+      'player:state',{...p,positionSampledAt:Date.now(),status:'playing',positionMs:100010,positionRevision:100}),base);
+    await wait(words[2]);
+    await page.evaluate(()=>{
+      window.__phaseLineChanges=[];
+      const area=document.querySelector('#lyricsLayer');
+      new MutationObserver(()=>window.__phaseLineChanges.push(Array.from(area.querySelectorAll('.txt.base'),
+        n=>n.textContent).join('').replace(/\s+/gu,''))).observe(area,{childList:true,subtree:true});
+    });
+    await app.evaluate(({BrowserWindow},p)=>BrowserWindow.getAllWindows()[0].webContents.send(
+      'player:state',{...p,positionSampledAt:Date.now(),status:'playing',positionMs:99740,positionRevision:100,
+        phaseAdjusting:true,phaseRate:.82}),base);
+    await page.waitForTimeout(240);
+    await wait(words[2]);
+    assert.ok(!(await page.evaluate(()=>window.__phaseLineChanges)).includes(squish(words[1])));
+    await app.evaluate(({BrowserWindow},p)=>BrowserWindow.getAllWindows()[0].webContents.send(
+      'player:state',{...p,positionSampledAt:Date.now(),status:'playing',positionMs:64000,positionRevision:101,
+        phaseAdjusting:false,phaseRate:1}),base);
+    await wait(words[1]);
+    report.nativePhaseDidNotRewindAndRealSeekDid=true;
+
     report.electron=await app.evaluate(()=>process.versions.electron);
     report.events=final.events;
     if(process.env.FICI_FAST_REPORT) fs.writeFileSync(process.env.FICI_FAST_REPORT,JSON.stringify(report,null,2)+'\n');

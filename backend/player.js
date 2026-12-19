@@ -139,12 +139,46 @@ class PlaybackClock {
     this.anchorAt = startAt;
     this.durationMs = 0;
     this.rate = 1;
+    this.phaseSlew = null;
+  }
+
+  phaseOffsetAt(now) {
+    const slew=this.phaseSlew;
+    if (!this.playing || !slew) return 0;
+    const progress=Math.max(0,Math.min(1,(now-slew.at)/slew.span));
+    return slew.delta*progress;
+  }
+
+  phaseActiveAt(now) {
+    return !!(this.playing && this.phaseSlew && now>=this.phaseSlew.at &&
+      now<this.phaseSlew.at+this.phaseSlew.span);
+  }
+
+  phaseRateAt(now) {
+    return this.phaseActiveAt(now) ? this.rate+this.phaseSlew.delta/this.phaseSlew.span : this.rate;
+  }
+
+  projectAt(now, historical=false) {
+    const age=historical ? now-this.anchorAt : Math.max(0,now-this.anchorAt);
+    let pos=this.anchorPos+(this.playing ? age*this.rate+this.phaseOffsetAt(now) : 0);
+    if (this.durationMs>0) pos=Math.min(pos,this.durationMs);
+    return Math.max(0,pos);
   }
 
   positionAt(now = nowMs()) {
-    let pos = this.playing ? this.anchorPos + Math.max(0, now - this.anchorAt) * this.rate : this.anchorPos;
-    if (this.durationMs > 0) pos = Math.min(pos, this.durationMs);
-    return Math.max(0, Math.round(pos));
+    return Math.round(this.projectAt(now));
+  }
+
+  slewPhase(delta,now=nowMs()) {
+    if (!this.playing || !Number.isFinite(delta) || !delta) return false;
+    const adjust=Math.max(-120,Math.min(120,delta));
+    // At half or quarter speed, a negative nudge must likewise remain a
+    // positive slope. Re-anchor without moving the projected position.
+    const span=Math.max(500,Math.abs(adjust)/(.20*this.rate));
+    this.anchorPos=this.projectAt(now);
+    this.anchorAt=now;
+    this.phaseSlew={at:now,span,delta:adjust};
+    return true;
   }
 
   setPlaying(playing, now = nowMs()) {
@@ -153,6 +187,7 @@ class PlaybackClock {
     this.playing = playing;
     this.anchorPos = pos;
     this.anchorAt = now;
+    this.phaseSlew = null;
   }
 
   reset(pos = 0, at = nowMs(), playing = false) {
@@ -161,6 +196,7 @@ class PlaybackClock {
     this.playing = !!playing;
     this.durationMs = 0;
     this.rate = 1;
+    this.phaseSlew = null;
   }
 
   setRate(value, at = nowMs()) {
@@ -169,12 +205,14 @@ class PlaybackClock {
     this.anchorPos = this.positionAt(at);
     this.anchorAt = at;
     this.rate = rate;
+    this.phaseSlew = null;
     return true;
   }
 
   sync(pos, at = nowMs(), playing = null) {
     this.anchorPos = Math.max(0, Number(pos) || 0);
     this.anchorAt = Number(at) || nowMs();
+    this.phaseSlew = null;
     if (playing !== null) this.playing = !!playing;
   }
 
@@ -926,6 +964,8 @@ class PlayerService extends EventEmitter {
       positionMs: this.track ? this.clock.positionAt(now) : 0,
       positionSampledAt: now,
       playbackRate: this.track ? this.clock.rate : 1,
+      phaseAdjusting: !!this.track && this.clock.phaseActiveAt(now),
+      phaseRate: this.track ? this.clock.phaseRateAt(now) : 1,
       clockProvisional: !!this.uiPendingFast && now < this.uiPendingFast.until &&
         this.uiPendingFast.key===this._uiTransactionKey(),
       clockSource: this._hasCurrentSmtc(now) ? 'smtc' :
@@ -1128,13 +1168,9 @@ class PlayerService extends EventEmitter {
       playbackChangedAt:this.playbackChangedAt, receivedAt:this.track?.receivedAt || now,
       settleUntil:this.uiSettleUntil, smtcEvidenceAt:this.smtcEvidenceAt,
       smtcCurrent:this._hasCurrentSmtc(now), hardObservedAt:this.uiHardObservedAt,
-      positionAt:at=>{
-        // A 25ms frame may be captured before the last reply reached the
-        // main process. Project from the anchor through capture time rather
-        // than incorrectly treating the old frame as if it were read now.
-        const pos=this.clock.playing ? this.clock.anchorPos+(at-this.clock.anchorAt)*this.clock.rate : this.clock.anchorPos;
-        return Math.max(0,this.clock.durationMs>0?Math.min(this.clock.durationMs,pos):pos);
-      },
+      // The screenshot may precede delivery of the previous anchor. Compare
+      // with the projected clock at capture, not at poll time.
+      positionAt:at=>this.clock.projectAt(at,true),
     };
   }
 
@@ -1277,7 +1313,7 @@ class PlayerService extends EventEmitter {
             now,rate:this.clock.rate,playing:this.rawStatus==='playing',smtcCurrent:this._hasCurrentSmtc(now),
             clockPosition:this.clock.positionAt(now),key:this._uiTransactionKey()+'|'+this.uiSurface,
           });
-          if (nudge) this.clock.sync(nudge.positionMs,now,true);
+          if (nudge) this.clock.slewPhase(nudge.deltaMs,now);
         } else if (sample.stage==='digits') this.uiVisiblePhase.reset();
       }
     }

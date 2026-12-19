@@ -30,6 +30,8 @@
     mode: 'boot', // boot | message | ready
     playing: false,
     playbackRate: 1,
+    animationRate: 1,
+    phaseBlend: false,
     lyricAdvanceMs: 0,
     localPos: 0,
     localPosAt: performance.now(),
@@ -874,7 +876,7 @@
   }
 
   function playerPosition(now = performance.now()) {
-    const elapsed = ui.playing ? Math.max(0, now - ui.localPosAt) * ui.playbackRate : 0;
+    const elapsed = ui.playing ? Math.max(0, now - ui.localPosAt) * ui.animationRate : 0;
     return window.lyricLayoutTools.playbackPositionWithinTrack(ui.player, ui.localPos + elapsed);
   }
 
@@ -997,9 +999,13 @@
     const predicted = playerPosition(now);
     const drift = position - predicted;
     const playing = nextPlayer.status === 'playing';
-    const hardSeek = !newSong && (Math.abs(drift) > 280 ||
-      (Number.isSafeInteger(nextPlayer.positionRevision) &&
-       nextPlayer.positionRevision !== prev.positionRevision));
+    const baseRate = window.lyricLayoutTools.playbackRate(nextPlayer.playbackRate);
+    const nextRate = window.lyricLayoutTools.phaseRateFor(nextPlayer,baseRate);
+    const phaseBlend = !newSong && playing && prev.status==='playing' && baseRate===ui.playbackRate &&
+      (nextPlayer.phaseAdjusting || prev.phaseAdjusting || (ui.phaseBlend && drift<-3));
+    const hasRevision = !newSong && Number.isSafeInteger(nextPlayer.positionRevision) &&
+      nextPlayer.positionRevision !== prev.positionRevision;
+    const hardSeek = !newSong && (hasRevision || (!phaseBlend && Math.abs(drift)>280));
 
     if (newSong) {
       cancelCoverPress();
@@ -1010,14 +1016,18 @@
     const previousAdvance = ui.lyricAdvanceMs;
     ui.player = nextPlayer;
     ui.playing = playing;
-    ui.playbackRate = window.lyricLayoutTools.playbackRate(nextPlayer.playbackRate);
+    ui.playbackRate = baseRate;
+    ui.animationRate = nextRate;
+    ui.phaseBlend = phaseBlend && !hardSeek;
     ui.lyricAdvanceMs = clamp(Number(nextPlayer.lyricAdvanceMs) || 0,-2000,2000);
     ui.localPosAt = now;
 
     if (newSong || hardSeek || prev.status !== nextPlayer.status || ui.playbackRate !== previousRate || !playing) {
       ui.localPos = position;
     } else {
-      ui.localPos = predicted + (Math.abs(drift) > 10 ? drift * 0.55 : 0);
+      const shown=window.lyricLayoutTools.runningPresentation(predicted,position,baseRate,nextRate,phaseBlend);
+      ui.localPos=shown.position;
+      ui.animationRate=shown.rate;
     }
     if (newSong) {
       ui.lineIndex = -2;

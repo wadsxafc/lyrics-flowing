@@ -57,3 +57,39 @@ test('shifted wall epoch, old generation and duplicate screenshots cannot create
   assert.equal(consume(model,view(91)),null);
   assert.equal(consume(model,view(92,{stamp:zero+92313+55})),null);
 });
+
+test('clock phase corrections slew at positive speed, while pause and real seeks cut off prior nudges',()=>{
+  const {PlaybackClock}=require('../backend/player');
+  const clock=new PlaybackClock(1);
+  clock.reset(10000,1000,true);
+  clock.setRate(.25,1000);
+  const before=clock.positionAt(2000);
+  assert.equal(clock.slewPhase(-120,2000),true);
+  assert.equal(clock.positionAt(2000),before,'smoothing starts at the already visible position');
+  const read=Array.from({length:1500},(_,i)=>clock.positionAt(2000+i*2));
+  assert.ok(read.every((v,i)=>i===0 || v>=read[i-1]),'quarter-speed phase slew never runs backwards');
+  assert.ok(clock.phaseRateAt(2200)>.19 && clock.phaseRateAt(2200)<.25);
+  clock.setPlaying(false,3450);
+  const paused=clock.positionAt(5000);
+  assert.equal(paused,clock.positionAt(6000));
+  assert.equal(clock.slewPhase(110,6000),false);
+  clock.setPlaying(true,7000);
+  clock.slewPhase(-60,7200);
+  clock.sync(3000,7300,true);
+  assert.equal(clock.positionAt(7300),3000,'real user seek remains instant');
+  assert.equal(clock.phaseActiveAt(7300),false);
+});
+
+test('real presentation helper never rewinds a phase-blended same-track lyric line or word',()=>{
+  const {activeIndex,runningPresentation}=require('../src/lyric-layout');
+  // A measured high-delay-type discrepancy straddles both a line and a word.
+  const lines=[{start:1000},{start:2000}];
+  const words=[{start:1890},{start:1990},{start:2050}];
+  const predicted=2010, observed=1895;
+  const blend=runningPresentation(predicted,observed,1,.86,true);
+  assert.equal(blend.position,predicted);
+  assert.equal(activeIndex(lines,blend.position),1);
+  assert.equal(activeIndex(words,blend.position),1);
+  assert.ok(blend.rate>0 && blend.rate<1);
+  assert.ok(runningPresentation(predicted,observed,1,1,false).position<predicted);
+});
