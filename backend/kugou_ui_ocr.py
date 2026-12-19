@@ -37,7 +37,7 @@ if VENDOR not in sys.path:
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-from kugou_clock_fast import ClockRoi, find_clock_box
+from kugou_clock_fast import ClockRoi, find_clock_box, position_and_total
 
 USER32 = ctypes.WinDLL("user32", use_last_error=True)
 GDI32 = ctypes.WinDLL("gdi32", use_last_error=True)
@@ -434,7 +434,39 @@ def _observed(presenter, recognizer):
     return SimpleNamespace(text=presenter.text, recognizer=recognizer)
 
 
-async def _read_ocr_bmp(bmp_bytes, geometry=None, observed_at=0):
+async def _recheck_fast_frame(frame, locator, geometry, observed_at, token):
+    # The general recognizer gets the *same* captured pixels independently.
+    # Its reading must be a complete, uniquely located clock in the original
+    # ROI. Never use arbitrary text elsewhere in the window as a correction.
+    numbers = position_and_total(token)
+    verified_box = locator.box
+    limit = _ocr_limit()
+    whole = (0, 0, frame.width, frame.height)
+    for target, scales in ((verified_box, (3, 2)), (whole, (2,))):
+        for box, size, encoded in _probe_plan(frame, target, scales, limit):
+            try:
+                result = await _recognize_ocr_bytes(encoded)
+                parsed = parse_clock_text(result.text)
+                if not parsed or parsed["durationMs"] != locator.total:
+                    continue
+                numeric = parsed["positionMs"], parsed["durationMs"]
+                located = find_clock_box(result, numeric, box, size, frame.size)
+                if not located or max(abs(a-b) for a,b in zip(located[1], verified_box)) > 5:
+                    continue
+            except Exception:
+                continue
+            if numeric == numbers:
+                locator.accept_generic(frame, geometry, observed_at, located, numeric, full=target==whole)
+            else:
+                # Disagreement never trains speculative glyph templates.
+                locator.clear()
+            return SimpleNamespace(text=result.text, recognizer=(
+                "windows-full" if target==whole else "windows-roi"), verifiedClock=True)
+    locator.clear()
+    return SimpleNamespace(text="", recognizer="windows-roi", verifiedClock=False)
+
+
+async def _read_ocr_bmp(bmp_bytes, geometry=None, observed_at=0, on_fast=None):
     '''PrintWindow still captures the complete window; ROI only reduces OCR work.'''
     last_result = None
     last_error = None
@@ -463,6 +495,17 @@ async def _read_ocr_bmp(bmp_bytes, geometry=None, observed_at=0):
             token = locator.try_digits(ink, observed_at, remember=not recheck)
             if token and not recheck:
                 return SimpleNamespace(text=token, recognizer="digits-roi")
+            if on_fast and not token and not locator.needs_full(observed_at, hard=True):
+                possible_seek = locator.try_digits(ink, observed_at, remember=False, seek_only=True)
+                if possible_seek and on_fast(possible_seek):
+                    try:
+                        return await asyncio.wait_for(
+                            _recheck_fast_frame(frame, locator, geometry, observed_at, possible_seek),
+                            timeout=.60,
+                        )
+                    except asyncio.TimeoutError:
+                        locator.clear()
+                        return SimpleNamespace(text="", recognizer="windows-roi", verifiedClock=False)
             if not token and not locator.needs_full(observed_at, hard=True):
                 # A likely seek, unfamiliar number or local audit: use WinRT
                 # on the known small region first. An apparently misplaced
@@ -527,7 +570,7 @@ async def _read_ocr_bmp(bmp_bytes, geometry=None, observed_at=0):
     return _observed(await _recognize_ocr_bytes(bmp_bytes), "windows-full")
 
 
-async def read_kugou_ui_sample():
+async def read_kugou_ui_sample(on_fast=None, media_track=None):
     """Capture and OCR the current KuGou player clock, or return ok=false."""
     started_at = int(time.time() * 1000)
     window = find_kugou_window()
@@ -549,42 +592,41 @@ async def read_kugou_ui_sample():
             dpi = 0
         geometry = (
             window["hwnd"], window.get("width"), window.get("height"), dpi,
-            capture_info.get("captureMethod"),
+            capture_info.get("captureMethod"), media_track,
         )
-        result = await _read_ocr_bmp(bmp, geometry, center)
+
+        def packet(parsed, recognizer):
+            return {
+                "ok": True,
+                "positionMs": parsed["positionMs"],
+                "durationMs": parsed["durationMs"],
+                "observedAt": center,
+                "captureStartAt": capture_info["captureStartAt"],
+                "captureEndAt": capture_info["captureEndAt"],
+                "source": "kugou-window-ocr",
+                "captureMethod": capture_info.get("captureMethod", ""),
+                "recognizer": recognizer,
+            }
+
+        def send_fast(token):
+            parsed = parse_clock_text(token)
+            return bool(parsed and on_fast and on_fast(packet(parsed, "digits-roi")))
+
+        result = await _read_ocr_bmp(bmp, geometry, center, send_fast if on_fast else None)
         parsed = parse_clock_text(result.text)
+        if parsed:
+            reply = packet(parsed, getattr(result, "recognizer", "windows-full"))
+            reply["verifiedClock"] = getattr(result, "verifiedClock", False)
+            return reply
+        error = "clock-not-found"
     except Exception as exc:
         _clock_locator().clear()
-        return {
-            "ok": False,
-            "error": str(exc) or exc.__class__.__name__,
-            "windowTitle": window["title"],
-            "observedAt": started_at,
-            "source": "kugou-window-ocr",
-        }
-    if not parsed:
-        return {
-            "ok": False,
-            "error": "clock-not-found",
-            "raw": result.text,
-            "windowTitle": window["title"],
-            "observedAt": started_at,
-            "source": "kugou-window-ocr",
-            "captureMethod": capture_info.get("captureMethod", ""),
-        }
-    return {
-        "ok": True,
-        "positionMs": parsed["positionMs"],
-        "durationMs": parsed["durationMs"],
-        "observedAt": (capture_info["captureStartAt"] + capture_info["captureEndAt"]) // 2,
-        "captureStartAt": capture_info["captureStartAt"],
-        "captureEndAt": capture_info["captureEndAt"],
-        "windowTitle": window["title"],
-        "raw": parsed["raw"],
-        "source": "kugou-window-ocr",
-        "captureMethod": capture_info.get("captureMethod", ""),
-        "recognizer": getattr(result, "recognizer", "windows-full"),
-    }
+        error = str(exc) or exc.__class__.__name__
+    bounds = capture_info.get("captureStartAt"), capture_info.get("captureEndAt")
+    if all(isinstance(n, int) for n in bounds):
+        return {"ok":False, "error":error, "observedAt":sum(bounds)//2,
+                "captureStartAt":bounds[0], "captureEndAt":bounds[1], "source":"kugou-window-ocr"}
+    return {"ok":False, "error":error, "observedAt":started_at, "source":"kugou-window-ocr"}
 
 
 def _write_json_atomic(path, payload):
@@ -598,13 +640,14 @@ def _write_json_atomic(path, payload):
         for _ in range(6):
             try:
                 os.replace(temp, target)
-                return
+                return True
             except PermissionError:
                 time.sleep(0.02)
         with open(target, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(data)
+        return True
     except Exception:
-        pass
+        return False
     finally:
         try:
             if os.path.exists(temp):
@@ -613,31 +656,60 @@ def _write_json_atomic(path, payload):
             pass
 
 
-async def _ui_reader_loop(state_file, interval):
+async def _ocr_cycle(state_file, verify_file, bridge_run, generation, get_context, read=None, write=None):
+    # The original capture loop remains at 0.8 s. Only a confidently decoded
+    # discontinuity uses this extra, separate reply slot before the next tick.
+    reader = read or read_kugou_ui_sample
+    writer = write or _write_json_atomic
+    identity = get_context() if get_context else None
+    emitted = None
+
+    def publish_fast(sample):
+        nonlocal emitted
+        if not identity or get_context() != identity or not state_file:
+            return False
+        first = dict(sample, stage="fast", uiRun=bridge_run, generation=generation, uiEpoch=identity[0])
+        if writer(state_file, first):
+            emitted = first
+            return True
+        return False
+
+    try:
+        sample = await reader(publish_fast if verify_file and bridge_run else None, identity[1] if identity else None)
+    except Exception as exc:
+        sample = {"ok":False, "error":str(exc) or exc.__class__.__name__,
+                  "observedAt":int(time.time()*1000), "source":"kugou-window-ocr"}
+    if get_context and get_context()!=identity:
+        return  # Composition changed while the underlying capture was running.
+    if bridge_run:
+        if not identity:
+            return
+        sample.update(stage="verify" if emitted else "normal", uiRun=bridge_run, generation=generation, uiEpoch=identity[0])
+        if emitted:
+            # An unsuccessful reply still bears the exact original frame id.
+            for key in ("observedAt","captureStartAt","captureEndAt"):
+                sample[key] = emitted[key]
+    target = verify_file if emitted else state_file
+    if target:
+        writer(target, sample)
+
+
+async def _ui_reader_loop(state_file, interval, verify_file="", bridge_run="", get_context=None):
+    generation = 0
     while True:
+        generation += 1
         cycle_start = time.monotonic()
-        try:
-            sample = await read_kugou_ui_sample()
-        except Exception as exc:
-            sample = {
-                "ok": False,
-                "error": str(exc) or exc.__class__.__name__,
-                "observedAt": int(time.time() * 1000),
-                "source": "kugou-window-ocr",
-            }
-        if state_file:
-            _write_json_atomic(state_file, sample)
+        await _ocr_cycle(state_file, verify_file, bridge_run, generation, get_context)
         elapsed = time.monotonic() - cycle_start
         await asyncio.sleep(max(0.2, interval - elapsed))
 
 
-def start_ui_reader_thread(state_file, interval=0.8):
-    """Start the OCR reader in a daemon thread; safe to ignore if unavailable."""
+def start_ui_reader_thread(state_file, interval=0.8, verify_file="", bridge_run="", get_context=None):
+    # The bridge keeps running if Windows OCR is not available.
     def target():
         try:
-            asyncio.run(_ui_reader_loop(state_file, interval))
+            asyncio.run(_ui_reader_loop(state_file, interval, verify_file, bridge_run, get_context))
         except Exception:
-            # The bridge keeps running. The local clock remains the fallback.
             return
 
     thread = threading.Thread(target=target, name="kugou-ui-ocr", daemon=True)

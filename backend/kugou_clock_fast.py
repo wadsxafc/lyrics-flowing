@@ -262,7 +262,7 @@ class ClockRoi:
         # refresh on the next stable frame (never indefinitely).
         return stamp - self.last_full >= _FULL_RELOCALIZE_MS * (2 if hard else 1)
 
-    def try_digits(self, ink, stamp, *, remember=True):
+    def try_digits(self, ink, stamp, *, remember=True, seek_only=False):
         if (self.position is None or stamp <= self.last_seen or self.fast_streak >= _MAX_FAST_STREAK
                 or not compatible_grammar(ink, self.grammar)):
             return None
@@ -276,10 +276,12 @@ class ClockRoi:
                 if confirmed:
                     scores.append((min(confirmed), label))
             scores.sort()
-            if not scores or scores[0][0] > _MATCH_ERROR or (len(scores) > 1 and scores[1][0] - scores[0][0] < _AMBIGUITY_GAP):
+            match_error = 4 if seek_only else _MATCH_ERROR
+            ambiguity_gap = 17 if seek_only else _AMBIGUITY_GAP
+            if not scores or scores[0][0] > match_error or (len(scores) > 1 and scores[1][0] - scores[0][0] < ambiguity_gap):
                 return None
             # Also abstain for ambiguity with a still unconfirmed different label.
-            if any(distance(glyph, v.glyph) - scores[0][0] < _AMBIGUITY_GAP
+            if any(distance(glyph, v.glyph) - scores[0][0] < ambiguity_gap
                    for label in allowed if label != scores[0][1]
                    for v in self.variants.get(label, ()) if v.seen < 2):
                 return None
@@ -291,10 +293,10 @@ class ClockRoi:
         p, total = expected
         elapsed = stamp - self.last_seen
         allowance = math.ceil((elapsed + 175) / 1000) * 1000
-        if total != self.total or p < self.position or p - self.position > allowance:
-            # A real seek, or an untrustworthy digit. Let WinRT read that ROI.
+        discontinuity = p < self.position or p - self.position > allowance
+        if total != self.total or seek_only != discontinuity:
             return None
-        if remember:
+        if remember and not seek_only:
             self.position, self.last_seen = p, stamp
             self.fast_streak += 1
         return token

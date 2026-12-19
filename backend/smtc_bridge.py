@@ -123,6 +123,8 @@ class MediaBridge:
         self.sequence = 0
         self.last_cover_hash: str | None = None
         self.last_cover_mime: str = ""
+        self._ui_fields = ((), ())
+        self.ui_context = (0, 0)  # immutable (media-state epoch, track epoch)
 
     async def _manager(self):
         if self.manager is None:
@@ -272,6 +274,12 @@ class MediaBridge:
             err = {"type": "error", "error": str(exc) or exc.__class__.__name__}
             self._write_error(err, state_file)
             return
+        ui_track = tuple(state.get(k) for k in ("sourceAppId","title","artist","album"))
+        ui_transport = (state.get("status"), state.get("playbackRate"))
+        fields = (ui_track, ui_transport)
+        epoch, track_epoch = self.ui_context
+        context = (epoch + (self._ui_fields != fields), track_epoch + (self._ui_fields[0] != ui_track))
+        state["uiEpoch"] = context[0]
         payload = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
         if only_on_change and payload == self.last_payload:
             return
@@ -284,6 +292,8 @@ class MediaBridge:
         else:
             sys.stdout.write(line + "\n")
             sys.stdout.flush()
+        self._ui_fields = fields
+        self.ui_context = context
         self.sequence += 1
         self.last_payload = payload
 
@@ -300,7 +310,7 @@ class MediaBridge:
 async def main_async(args) -> int:
     bridge = MediaBridge()
     state_file = args.state_file
-    for candidate in (state_file, args.ui_state_file):
+    for candidate in (state_file, args.ui_state_file, args.ui_verify_file):
         if candidate:
             parent = os.path.dirname(os.path.abspath(candidate))
             try:
@@ -311,7 +321,9 @@ async def main_async(args) -> int:
         try:
             from kugou_ui_ocr import start_ui_reader_thread
 
-            start_ui_reader_thread(args.ui_state_file, interval=args.ui_interval)
+            start_ui_reader_thread(args.ui_state_file, interval=args.ui_interval,
+                                   verify_file=args.ui_verify_file, bridge_run=args.ui_run,
+                                   get_context=lambda: bridge.ui_context)
         except Exception as exc:
             sys.stderr.write(
                 "[ui-ocr] unavailable: %s\n" % (str(exc) or exc.__class__.__name__)
@@ -344,6 +356,8 @@ def main() -> int:
         default="",
         help="also read KuGou's visible bottom time clock with PrintWindow+OCR and write it here",
     )
+    parser.add_argument("--ui-verify-file", default="")
+    parser.add_argument("--ui-run", default="")
     parser.add_argument("--ui-interval", type=float, default=0.8)
     args = parser.parse_args()
 
