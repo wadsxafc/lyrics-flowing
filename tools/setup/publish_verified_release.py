@@ -196,7 +196,9 @@ def publish_once(query, binary, dest, expected_assets, run_id, commit, pause=tim
     no_existing_release(query)
     url = f"https://github.com/{REPO}/actions/runs/{run_id}"
     notes = ("- 酷狗窗口可见且数字可识别时，浮词直接接收快读的进度并后台核验同一帧。直报中断时仍能退回文件同步。"
-             "\n- 新增应用内更新：浮词在后台下载并校验官方版本，准备好后从托盘选择「安装并重启」。"
+             "\n- 新增应用内更新：浮词在后台下载并校验官方版本，准备好后从窗口左上角 ··· 选择「安装并重启」。"
+             "\n- 关闭窗口即退出，不再驻留托盘。最小化不退出，歌词继续同步。"
+             "\n- 首句动效保留。后续歌词不在起始态停留，保留更短的过渡；逐字着色按原时间开始。"
              "\n- 从 1.0.13/1.0.14 首次升级请运行本页 Setup。正常安装不需要卸载或删目录，设置和本地 LRC 会保留。"
              "\n- 安装包未配置 Windows 发布者签名；正常的系统安全提示不会被关闭。"
              f"\n\n[Windows 普通账户升级验证]({url})\n源码：{commit}")
