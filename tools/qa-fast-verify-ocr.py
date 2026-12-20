@@ -37,8 +37,11 @@ class Input:
         self.written = []
         self.context = (11, 21)
         new._clock_locator().clear()
+        self.geometry = (1,1920,1080,96,1,1234)
         new.find_kugou_window = lambda: {
-            "hwnd":1, "width":1920, "height":1080, "title":"Offline generated fixture"}
+            "hwnd":1, "width":1920, "height":1080, "title":"Offline generated fixture",
+            "geometry":self.geometry}
+        new.get_window_geometry = lambda hwnd: self.geometry if hwnd == 1 else None
         new.capture_bottom_bmp = self.capture
         new._recognize_ocr_bytes = self.recognize
         new._ocr_limit = lambda: 2600
@@ -46,7 +49,7 @@ class Input:
     def capture(self, _, info):
         now = ms()
         self.stats.update(captureAtWall=now,capturePerf=tick())
-        info.update(captureStartAt=now,captureEndAt=now,captureMethod="fixture")
+        info.update(captureStartAt=now,captureEndAt=now,captureMethod="fixture",captureGeometry=self.geometry)
         return self.pixels
 
     async def recognize(self, payload):
