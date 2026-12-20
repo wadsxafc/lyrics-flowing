@@ -1,0 +1,56 @@
+name: Floating Lyrics manual Windows x64 preview · build only
+on:
+  push:
+    branches: [candidate/manual-preview]
+permissions:
+  contents: read
+jobs:
+  build-preview:
+    if: github.repository == 'wadsxafc/lyrics-flowing' && github.ref == 'refs/heads/candidate/manual-preview'
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build the manual NSIS Preview and verify its exact source and checksum
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $commit = (git rev-parse HEAD)
+          if ($LASTEXITCODE -ne 0 -or $commit -cne $env:GITHUB_SHA) { throw 'Checkout does not match the candidate commit.' }
+          if (git status --porcelain) { throw 'Use the exact clean checkout.' }
+          $runtime = Join-Path $env:RUNNER_TEMP 'electron-v37.10.3-win32-x64.zip'
+          Invoke-WebRequest -Uri 'https://github.com/electron/electron/releases/download/v37.10.3/electron-v37.10.3-win32-x64.zip' -OutFile $runtime
+          if ((Get-FileHash -LiteralPath $runtime -Algorithm SHA256).Hash -ine 'af69b8a4326432a8bf655eb23f808dcff02bcb2555cac9667e72e943f53542e4') { throw 'Electron download digest mismatch.' }
+          $zip = Join-Path $env:RUNNER_TEMP 'floating-manual-preview-source.zip'
+          $out = Join-Path $env:RUNNER_TEMP 'floating-manual-preview'
+          python -B tools/build-branch-portable.py $runtime $zip --local-preview
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned source payload did not build.' }
+          $nsis = Get-Command makensis.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+          if (-not $nsis) { $nsis = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'NSIS\makensis.exe' }
+          if (-not (Test-Path -LiteralPath $nsis -PathType Leaf)) { throw 'The Windows runner has no NSIS compiler.' }
+          $zipSha = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          python -B tools/setup/build_manual_preview.py $zip $out --makensis $nsis --expected-commit $commit --expected-sha256 $zipSha
+          if ($LASTEXITCODE -ne 0) { throw 'The manual preview Setup did not build.' }
+          $info = Get-Content -LiteralPath (Join-Path $out 'preview-build.json') -Raw | ConvertFrom-Json
+          $setup = Join-Path $out 'FloatingLyrics-1.0.15-Preview1-win64-Setup.exe'
+          if ($info.channel -cne 'manual-preview' -or $info.appCommit -cne $commit -or $info.updaterEligible -ne $false -or
+              (Get-Item -LiteralPath $setup).Length -ne $info.installerBytes -or
+              (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ine $info.setupSHA256) {
+            throw 'Preview output does not match the source and build receipt.'
+          }
+          "Manual Preview only, source $commit; Windows publisher signature status: $((Get-AuthenticodeSignature -LiteralPath $setup).Status)"
+      - name: Upload only the manual preview Setup and its receipts; do not publish
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: floating-lyrics-windows-x64-manual-preview
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/floating-manual-preview/FloatingLyrics-1.0.15-Preview1-win64-Setup.exe
+            ${{ runner.temp }}/floating-manual-preview/preview-sha256.txt
+            ${{ runner.temp }}/floating-manual-preview/preview-build.json
