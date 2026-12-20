@@ -1,0 +1,102 @@
+'use strict';
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const {PlayerService}=require('../backend/player');
+const {parseKrc,parseLrc}=require('../backend/lyrics');
+const {activeIndex,snapshotPosition}=require('../src/lyric-layout');
+
+function player(t) {
+  const epoch=30_000_000,duration=60_000;
+  let now=epoch,seq=0,fetches=0;
+  t.mock.method(globalThis,'setImmediate',fn=>fn());
+  t.mock.method(Date,'now',()=>now);
+  const p=new PlayerService();
+  p._loadLyricsAndArt=()=>{fetches++};
+  p.iniReader.read=()=>null;
+  function smtc(ms,pos,stamp=ms,other={}) {
+    now=epoch+ms;
+    p._onBridgeState({sourceAppId:'KGMusic.exe',title:'Loop fixture',artist:'Fixture',
+      status:'playing',positionMs:pos,durationMs:duration,bridgeSequence:++seq,
+      timelineUpdatedAt:epoch+stamp,...other});
+    return p.getPlayerState();
+  }
+  function ocr(ms,pos,seen=ms-20,other={}) {
+    now=epoch+ms;
+    const at=epoch+seen;
+    p._applyUiSample({ok:true,positionMs:pos,durationMs:duration,observedAt:at,
+      captureStartAt:at-9,captureEndAt:at+9,...other});
+    return p.getPlayerState();
+  }
+  return {p,epoch,duration,smtc,ocr,fetches:()=>fetches};
+}
+test('repeat at same title: two compatible head captures defeat fresh but frozen SMTC tail',t=>{
+  const f=player(t);const before=f.smtc(0,59_500);
+  f.smtc(600,60_000);
+  assert.equal(f.ocr(650,0).positionRevision,before.positionRevision);
+  // Each fresh tail packet used to erase the first OCR phase sample.
+  f.smtc(925,60_000);
+  const replay=f.ocr(1070,0);
+  assert.equal(replay.positionRevision,before.positionRevision+1);
+  assert.equal(replay.restartPositionRevision,replay.positionRevision);
+  assert.ok(replay.positionMs<1200,JSON.stringify(replay));
+  assert.equal(replay.songKey,before.songKey);
+  assert.equal(replay.trackRevision,before.trackRevision);
+  assert.equal(f.fetches(),1);
+  const frozenAgain=f.smtc(1120,60_000);
+  assert.equal(frozenAgain.positionRevision,replay.positionRevision);
+  assert.ok(frozenAgain.positionMs<1500);
+  // An in-flight previous-pass UI sample must not undo the restart.
+  assert.equal(f.ocr(1170,59_000,905).positionRevision,replay.positionRevision);
+  assert.ok(f.ocr(1550,1000).positionMs<2300);
+});
+test('repeat fence retains exact manual seeks, paused scrubs, and new song identity',t=>{
+  const f=player(t);const prev=f.smtc(0,52_000);
+  const manual=f.smtc(300,9600);
+  assert.equal(manual.positionMs,9600);
+  assert.equal(manual.positionRevision,prev.positionRevision+1);
+  assert.equal(manual.restartPositionRevision,null);
+  const paused=f.smtc(550,59_700,550,{status:'paused'});
+  assert.equal(f.ocr(700,0).positionRevision,paused.positionRevision);
+  const pausedSeek=f.smtc(950,0,950,{status:'paused'});
+  assert.equal(pausedSeek.positionMs,0);
+  const next=f.smtc(1300,0,1300,{title:'Another fixture'});
+  assert.notEqual(next.songKey,pausedSeek.songKey);
+  assert.notEqual(next.trackRevision,pausedSeek.trackRevision);
+});
+test('repeat evidence requires verified matching duration and two independent compatible frames',t=>{
+  const f=player(t);const before=f.smtc(0,59_900);
+  f.ocr(330,0,310,{durationMs:42_000});
+  f.ocr(690,0,670,{durationMs:42_000});
+  assert.equal(f.p.getPlayerState().positionRevision,before.positionRevision);
+  f.ocr(1060,0,1040);
+  f.ocr(1260,0,1040); // duplicate pixels must not corroborate
+  assert.equal(f.p.getPlayerState().positionRevision,before.positionRevision);
+  const replay=f.ocr(1470,1000,1450);
+  assert.equal(replay.positionRevision,before.positionRevision+1);
+});
+test('authoritative stamped wrap and another cycle each increment position revision once',t=>{
+  const f=player(t);const before=f.smtc(0,59_700);
+  const wrap=f.smtc(420,80,400);
+  assert.equal(wrap.positionMs,100);
+  assert.equal(wrap.positionRevision,before.positionRevision+1);
+  assert.equal(f.smtc(820,59_700,300).positionRevision,wrap.positionRevision);
+  assert.equal(f.smtc(1190,870,1190).positionRevision,wrap.positionRevision);
+  f.smtc(60000,59_700);
+  const next=f.smtc(60420,80,60400);
+  assert.equal(next.positionRevision,wrap.positionRevision+1);
+  assert.equal(next.trackRevision,wrap.trackRevision);
+  assert.equal(f.fetches(),1);
+});
+
+test('loop timeline naturally selects the opening line in both LRC and KRC',t=>{
+  const f=player(t); const end=f.smtc(0,59_700);
+  const head=f.smtc(450,20,440);
+  assert.equal(head.restartPositionRevision,head.positionRevision);
+  const plain=parseLrc('[00:00.00]Opening line\n[00:16.00]Mid song\n[00:58.00]Last phrase');
+  const timed=parseKrc('[0,8000]<0,2000,0>Opening<2000,2000,0> line\n[16000,1000]<0,1000,0>Middle\n[58000,1700]<0,1700,0>Last phrase');
+  for(const p of [plain,timed]){
+    const lines=p.lines || p;
+    assert.equal(activeIndex(lines,snapshotPosition(end,end.positionSampledAt)),2);
+    assert.equal(activeIndex(lines,snapshotPosition(head,head.positionSampledAt)),0);
+  }
+});

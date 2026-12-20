@@ -78,6 +78,13 @@ const UI_DURATION_SAFETY_MS = 1000;
 // Kugou's UI a moment to catch up before trusting an OCR sample.
 const UI_TRACK_SETTLE_MS = 3000;
 const POSITION_JUMP_MS = 280;
+// Known same-track finish-to-start boundary, not a prediction that repeat is enabled.
+const RESTART_MIN_DURATION_MS = 10000;
+const RESTART_TAIL_MS = 2200;
+const RESTART_HEAD_MS = 1800;
+const RESTART_CONFIRM_MIN_MS = 280;
+const RESTART_CONFIRM_MAX_MS = 1650;
+const RESTART_ECHO_MS = 1500;
 // Windows recommends refreshing the published timeline every ~5s. A real,
 // visible clock may confirm a seek when the session keeps an older anchor.
 const SMTC_ACTIVE_EVIDENCE_MS = 6000;
@@ -862,6 +869,9 @@ class PlayerService extends EventEmitter {
     this.smtcEverAligned = false;
     this.playbackChangedAt = 0;
     this.positionRevision = 0;
+    this.restartCandidate = null;
+    this.restartFence = null;
+    this.lastSmtcPositionMs = null;
     this.stoppedSince = 0;
 
     this.coverBuffer = null;
@@ -978,6 +988,7 @@ class PlayerService extends EventEmitter {
       clockSource: this._hasCurrentSmtc(now) ? 'smtc' :
         (this.track && this.uiSync.isFresh(now) ? 'ocr' : 'estimate'),
       positionRevision: this.positionRevision,
+      restartPositionRevision: this.restartFence?.revision ?? null,
       trackRevision: this.trackRevision,
       durationMs: this.track ? this.clock.durationMs || Number(this.track.knownDurationMs) || 0 : 0,
       durationKnown: !!this.track && this.clock.durationMs > 0,
@@ -1417,7 +1428,9 @@ class PlayerService extends EventEmitter {
         Number.isSafeInteger(sample.generation) && sample.generation>this.uiFastSeen && this._allowOcrSurface(sample,true)) {
       this.uiFastSeen=sample.generation;
       const context=this._uiEvidenceContext(now);
-      if (this.bridgeReady && fastTarget(sample,context)!==null) {
+      if (this.bridgeReady &&
+          !this._nearTrackRestart(sample.positionMs,sample.durationMs,sample.observedAt) &&
+          fastTarget(sample,context)!==null) {
         this.uiVisiblePhase.reset();
         this.uiPendingFast=null;
         this.uiLastFast=sample;
@@ -1480,6 +1493,61 @@ class PlayerService extends EventEmitter {
     this._applyUiSample(sample);
   }
 
+  _nearTrackRestart(position, duration, at) {
+    const known=this.actualDurationMs;
+    return this.rawStatus==='playing' && known>=RESTART_MIN_DURATION_MS &&
+      Number.isFinite(duration) && Math.abs(duration-known)<=UI_DURATION_TOLERANCE_MS &&
+      Number.isFinite(position) && position>=0 && position<=RESTART_HEAD_MS &&
+      Number.isFinite(at) && this.clock.projectAt(at,true)>=known-RESTART_TAIL_MS;
+  }
+
+  _finishTrackRestart(seenAt, arrivedAt, source) {
+    this.restartCandidate=null;
+    this.restartFence={seenAt, arrivedAt, source, staleSmtcPos:this.lastSmtcPositionMs};
+    this.uiPendingFast=null;
+    this.uiLastFast=null;
+    this.uiVerifier=null;
+    this.uiVisiblePhase.reset();
+    this.uiSync.discardPending(seenAt);
+    this.uiSync.trackAdopted=true;
+    this.uiHardObservedAt=Math.max(this.uiHardObservedAt,seenAt);
+    this.uiHardRevision++;
+    this.iniSync.clearPendingSeek();
+  }
+
+  _observeTrackRestart(sample, now) {
+    const at=Number(sample.observedAt);
+    const rate=this.clock.rate;
+    const phase=ocrPhase(sample,at,now,rate);
+    // Two separate pixels, framed after the last status/recording boundary.
+    // Keep this narrow proof independent of noisy fresh SMTC tail reposts.
+    if (!sample.ok || !phase || now-at>RESTART_CONFIRM_MAX_MS ||
+        sample.captureStartAt<Math.max(this.track.receivedAt,this.uiSettleUntil,this.playbackChangedAt)) return;
+    const old=this.restartCandidate;
+    if (old && (at<=old.at || sample.captureStartAt<=old.end)) return;
+    const candidate={at,end:sample.captureEndAt,rate,phase,trackRevision:this.trackRevision};
+    const gap=old ? at-old.at : Infinity;
+    const proof=old && old.trackRevision===candidate.trackRevision && old.rate===rate &&
+      Math.abs(old.phase.durationMs-phase.durationMs)<=UI_DURATION_TOLERANCE_MS &&
+      gap<=RESTART_CONFIRM_MAX_MS ? sharedOcrPhase([old.phase,phase]) : null;
+    if (!proof) { this.restartCandidate=candidate; return; }
+    if (gap<RESTART_CONFIRM_MIN_MS) return;
+    const midpoint=(proof.low+proof.high)/2+now*rate;
+    this._finishTrackRestart(at,now,'ocr');
+    this.uiSync.lastGoodAt=at;
+    this.ocrSeekAt=Math.max(this.ocrSeekAt,at);
+    this.timelineReliable=false;
+    this._syncPosition(Math.max(0,midpoint),now,true);
+    this.restartFence.revision=this.positionRevision;
+    this._emitPlayer();
+  }
+
+  _resetTrackRestart() {
+    this.restartCandidate=null;
+    this.restartFence=null;
+    this.lastSmtcPositionMs=null;
+  }
+
   _applyUiSample(sample) {
     if (!this.track || Number(sample.observedAt) < this.uiSettleUntil) return;
     const sourceSig = String(sample.captureMethod || sample.source || 'ocr');
@@ -1490,6 +1558,15 @@ class PlayerService extends EventEmitter {
       );
     }
     const now = nowMs();
+    if (this.restartFence && (Number(sample.observedAt)<=this.restartFence.seenAt ||
+        (Number.isFinite(sample.captureStartAt) && sample.captureStartAt<=this.restartFence.seenAt))) return;
+    if (this._nearTrackRestart(sample.positionMs,sample.durationMs,Number(sample.observedAt)) &&
+        ocrPhase(sample,Number(sample.observedAt),now,this.clock.rate)) {
+      this._observeTrackRestart(sample,now);
+      return;
+    }
+    // No compatible new head after a trustworthy tail/mid-track frame.
+    if (sample.ok && this.restartCandidate && Number(sample.observedAt)>this.restartCandidate.at) this.restartCandidate=null;
     const smtcCurrent = this._hasCurrentSmtc(now);
     // Legacy samples carry no capture window, and are not strong enough to
     // contradict a current system reading. Modern OCR can run in parallel,
@@ -1586,6 +1663,16 @@ class PlayerService extends EventEmitter {
     // A status packet can carry an unpublished pre-seek timeline even though
     // the file was delivered later. It must not move the lyrics back.
     if (stamped && timestamp <= this.ocrSeekAt) return;
+    const fence=this.restartFence;
+    if (fence && ((stamped && timestamp<=fence.seenAt) ||
+        (fence.source==='ocr' && playing && receivedAt-fence.arrivedAt<=RESTART_ECHO_MS &&
+         msg.positionMs===fence.staleSmtcPos && duration>=RESTART_MIN_DURATION_MS &&
+         msg.positionMs>=duration-RESTART_TAIL_MS))) return;
+    const restarted=stamped && this._nearTrackRestart(msg.positionMs,duration,timestamp);
+    if (restarted) {
+      this._finishTrackRestart(Math.min(timestamp,receivedAt),receivedAt,'smtc');
+    }
+    this.lastSmtcPositionMs=msg.positionMs;
 
     this.timelineReliable = true;
     this.smtcReceivedAt = receivedAt;
@@ -1602,6 +1689,7 @@ class PlayerService extends EventEmitter {
     this.actualDurationMs = duration;
     const elapsed = stamped && playing ? Math.max(0, receivedAt - timestamp) * this.clock.rate : 0;
     this._syncPosition(Math.min(duration, msg.positionMs + elapsed), receivedAt);
+    if (restarted) this.restartFence.revision=this.positionRevision;
   }
 
   _recordingConflict(song) {
@@ -1738,6 +1826,7 @@ class PlayerService extends EventEmitter {
   }
 
   _beginTrack(meta, msg, receivedAt) {
+    this._resetTrackRestart();
     this._abortFetch();
     this._stopRetryTimer();
     this.stoppedSince = 0;
@@ -1892,6 +1981,7 @@ class PlayerService extends EventEmitter {
       }
     }
     if (wasPlaying !== this.clock.playing) {
+      this.restartCandidate=null;
       this.playbackChangedAt = at;
       this.uiSync.discardPending(at);
       this.iniSync.clearPendingSeek();
@@ -1923,7 +2013,7 @@ class PlayerService extends EventEmitter {
     if (!Number.isFinite(observedAt) || observedAt > now + 1000) return;
     // Do not let a delayed file override a freshly aligned visible clock or
     // reuse a checkpoint captured before a newer sample, track or pause/resume.
-    if (observedAt <= Math.max(this.uiSync.lastGoodAt, this.smtcTimelineAt)) return;
+    if (observedAt <= Math.max(this.uiSync.lastGoodAt, this.smtcTimelineAt,this.restartFence?.seenAt||0)) return;
     if (observedAt < this.track.receivedAt && !this.track.firstTrack) return;
     if (observedAt < this.playbackChangedAt && this.playbackChangedAt !== this.track.receivedAt) return;
 
@@ -2206,6 +2296,7 @@ class PlayerService extends EventEmitter {
   }
 
   _clearTrack() {
+    this._resetTrackRestart();
     this._abortFetch();
     this._stopRetryTimer();
     if (this.track) this.trackRevision += 1;

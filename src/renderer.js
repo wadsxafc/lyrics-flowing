@@ -988,13 +988,13 @@
     // With a stale/no active token, 'is-waiting' must not remain during play.
   }
 
-  function syncLyricsToPosition(instant = false) {
+  function syncLyricsToPosition(instant = false, reopen = false) {
     if (ui.mode !== 'ready' || !ui.lines.length) return;
     const position = lyricPosition();
     const active = displayedLineAt(position, instant);
     const display = active >= 0 ? active : 0;
     const mode = active >= 0 ? 'active' : 'waiting';
-    if (instant || display !== ui.lineIndex) {
+    if (instant || reopen || display !== ui.lineIndex) {
       const line = ui.lines[display];
       if (line) renderLine(display, line, mode, { instant });
       return;
@@ -1097,7 +1097,13 @@
     }
 
     if (ui.mode === 'ready' && nextPlayer.songKey === ui.lyricsForSong) {
-      syncLyricsToPosition(hardSeek || previousAdvance !== ui.lyricAdvanceMs);
+      // A confirmed loop back to the opening reuses the authored first-line
+      // entrance, even on a one-line song. An ordinary seek, or a late
+      // correction after the first line ended, still catches up instantly.
+      const reopening = hardSeek && playing && hasRevision &&
+        nextPlayer.restartPositionRevision === nextPlayer.positionRevision &&
+        activeLineIndexAt(lyricPosition()) <= 0;
+      syncLyricsToPosition(!reopening && (hardSeek || previousAdvance !== ui.lyricAdvanceMs), reopening);
     }
   }
 
