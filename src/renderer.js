@@ -694,11 +694,12 @@
     old.forEach((el) => el.remove());
   }
 
-  function makeTokenElement(token, schedule, instant) {
+  function makeTokenElement(token, schedule, instant, followingMs = null) {
     const el = document.createElement('span');
     el.className = 'token';
     if (token.isHero) el.classList.add('is-hero');
     if (instant) el.classList.add('is-instant');
+    if (followingMs !== null) el.classList.add('is-following-line');
 
     const style = el.style;
     style.left = `${token.x.toFixed(2)}px`;
@@ -707,11 +708,22 @@
     style.setProperty('--fw', String(token.weight));
     style.setProperty('--rot', `${token.rot.toFixed(2)}deg`);
     style.setProperty('--z', String(token.z));
-    style.setProperty('--dx', `${token.dx.toFixed(2)}px`);
-    style.setProperty('--dy', `${token.dy.toFixed(2)}px`);
-    style.setProperty('--spin', `${token.spin.toFixed(2)}deg`);
-    style.setProperty('--in-dur', `${token.inDur.toFixed(3)}s`);
-    style.setProperty('--in-delay', `${(token.inDelay + schedule).toFixed(3)}s`);
+    // A rapid note should not travel the same distance in two frames that
+    // a slow phrase travels in ten; shorten the movement as well as its time.
+    const motion = followingMs === null ? 1 : Math.min(1, followingMs / window.lyricLayoutTools.FOLLOWING_ENTRANCE_MAX_MS);
+    style.setProperty('--dx', `${(token.dx * motion).toFixed(2)}px`);
+    style.setProperty('--dy', `${(token.dy * motion).toFixed(2)}px`);
+    style.setProperty('--spin', `${(token.spin * motion).toFixed(2)}deg`);
+    if (followingMs !== null) {
+      style.setProperty('--entry-scale', (1 - 0.22 * motion).toFixed(3));
+      style.setProperty('--entry-from-opacity', (1 - 0.45 * motion).toFixed(3));
+    }
+    // Keep the opening line and status messages exactly as before. Following
+    // lines still move and settle, but all words start moving on their first frame.
+    const duration = followingMs === null ? token.inDur : followingMs / 1000;
+    const delay = followingMs === null ? token.inDelay + schedule : 0;
+    style.setProperty('--in-dur', `${duration.toFixed(3)}s`);
+    style.setProperty('--in-delay', `${delay.toFixed(3)}s`);
     style.setProperty('--bob', `${token.bob.toFixed(2)}px`);
     style.setProperty('--wob', `${token.wob.toFixed(2)}deg`);
     style.setProperty('--bob-dur', `${token.bobDur.toFixed(2)}s`);
@@ -780,7 +792,10 @@
   }
 
   function renderLine(lineIndex, line, lineMode, options = {}) {
-    const instant = !!options.instant;
+    const position = lyricPosition();
+    const following = lineIndex > 0;
+    const joiningMidLine = following && ui.lineIndex < 0 && position > line.start;
+    const instant = !!options.instant || joiningMidLine;
     retireTokens();
     removeMessageSub();
     ui.mode = 'ready';
@@ -813,8 +828,10 @@
       lyricsLayer.appendChild(ui.caption);
       container = ui.caption;
     }
+    const followingMs = following ? window.lyricLayoutTools.followingEntranceMs(
+      line, ui.lines[lineIndex + 1]?.start, position, ui.playbackRate) : null;
     for (const token of laidOut) {
-      const built = makeTokenElement(token, 0, instant);
+      const built = makeTokenElement(token, 0, instant, followingMs);
       ui.tokens.push(built);
       container.appendChild(built.el);
     }
@@ -885,8 +902,14 @@
   }
 
   function displayedLineAt(position, instant = false) {
-    const lead = ui.playing && !instant ? LYRIC_ENTRANCE_LEAD_MS * ui.playbackRate : 0;
-    return activeLineIndexAt(position + lead);
+    // A rest can still be used to reveal the next line early. Do not use its
+    // entrance to cut off the preceding line's last sung word, or skip quick lines.
+    const current = activeLineIndexAt(position);
+    if (!ui.playing || instant) return current;
+    const next = ui.lines[current + 1];
+    if (!next || next.start > position + LYRIC_ENTRANCE_LEAD_MS * ui.playbackRate) return current;
+    if (current < 0 || ui.lines[current].end <= position) return current + 1;
+    return current;
   }
 
   function tokenProgressAt(token, position) {
@@ -920,6 +943,13 @@
       const isActive = position >= tok.start && position < tok.end;
       if (isActive) {
         if (!tok.active) {
+          if (ui.lineIndex > 0) {
+            // Activate the ink now, independent of the continuing outer motion.
+            // Long words still ease slightly larger; a rapid note has no hold.
+            const remaining = (tok.end - position) / ui.playbackRate;
+            tok.textEl.style.setProperty('--emphasis-time', `${Math.min(340, remaining * 0.2).toFixed(1)}ms`);
+            tok.el.style.setProperty('--entry-from-opacity', '1');
+          }
           tok.active = true;
           tok.el.classList.add('is-active');
           if (ui.caption) {

@@ -39,6 +39,26 @@
     return Number.isFinite(value) && value >= 0.25 && value <= 4 ? value : 1;
   }
 
+  const FOLLOWING_ENTRANCE_MAX_MS = 180;
+
+  // Only for line 2 onward. Work in wall milliseconds so the transition gets
+  // shorter at faster playback rates, never longer than a third of the line
+  // nor half its shortest timed sung word. No timing source is modified.
+  function followingEntranceMs(line, nextStart, position, rate) {
+    const speed = playbackRate(rate);
+    const start = Number(line.start) || 0;
+    let end = Number.isFinite(line.end) && line.end > start ? line.end : Infinity;
+    if (Number.isFinite(nextStart) && nextStart >= start) end = Math.min(end, nextStart);
+    let budget = Math.min(FOLLOWING_ENTRANCE_MAX_MS, Math.max(0, end - Math.max(start, position)) / (3 * speed));
+    for (const word of line.words || []) {
+      if (Number.isFinite(word.start) && Number.isFinite(word.end) &&
+          word.end > word.start && word.end > position && String(word.text || '').trim()) {
+        budget = Math.min(budget, (word.end - word.start) / (2 * speed));
+      }
+    }
+    return Math.max(0, budget);
+  }
+
   function playbackPositionWithinTrack(player, position) {
     const duration = Number(player?.durationMs) || 0;
     return player?.durationKnown !== false && duration > 0 ? Math.min(duration, position) : position;
@@ -71,7 +91,7 @@
     return playbackPositionWithinTrack(player, pos + elapsed);
   }
 
-  const helpers = { groupSpans, activeIndex, snapshotPosition, playbackRate, playbackPositionWithinTrack, phaseRateFor, runningPresentation };
+  const helpers = { groupSpans, FOLLOWING_ENTRANCE_MAX_MS, followingEntranceMs, activeIndex, snapshotPosition, playbackRate, playbackPositionWithinTrack, phaseRateFor, runningPresentation };
   if (typeof module === 'object' && module.exports) module.exports = helpers;
   else root.lyricLayoutTools = helpers;
 })(globalThis);

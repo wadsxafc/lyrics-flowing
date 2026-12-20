@@ -251,6 +251,11 @@ body.is-idle .lyrics-layer {
   opacity: 1;
 }
 
+/* On subsequent lines the timestamped clip is already the colour transition.
+   A second opacity fade would swallow fast notes. Keep the slight scale ease. */
+.token.is-following-line .txt.fill { transition: none; }
+.token.is-following-line .token-text { transition-duration: var(--emphasis-time, 0.14s), 0s; }
+
 /* A readable fallback only for a line that cannot fit as scattered words. */
 .compact-lyric {
   position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
@@ -304,8 +309,8 @@ body[data-lyric-layout="edge"] .compact-lyric {
    -------------------------------------------------------------------------- */
 @keyframes token-in {
   0% {
-    opacity: 0.55;
-    transform: translate(calc(-50% + var(--dx, 0px)), calc(-50% + var(--dy, 26px))) scale(0.78)
+    opacity: var(--entry-from-opacity, 0.55);
+    transform: translate(calc(-50% + var(--dx, 0px)), calc(-50% + var(--dy, 26px))) scale(var(--entry-scale, 0.78))
       rotate(calc(var(--rot, 0deg) + var(--spin, 8deg)));
   }
   14% {

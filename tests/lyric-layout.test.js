@@ -23,3 +23,16 @@ test('seeking backwards and duplicate timestamps select the original active lyri
     assert.equal(activeIndex(rows,p), expected);
   assert.equal(activeIndex([],0),-1);
 });
+
+const {followingEntranceMs} = require('../src/lyric-layout');
+test('later lines never change timestamps and adapt their motion to cue, line and speed', () => {
+  const fast = {start:1000, end:1300, words:[
+    {text:'hey', start:1000, end:1060}, {text:'ho', start:1060, end:1180}]};
+  assert.equal(followingEntranceMs(fast, 1350, 1000, 1), 30);
+  assert.equal(followingEntranceMs(fast, 1350, 1000, 2), 15);
+  assert.equal(followingEntranceMs({start:1000,end:5000}, 5000, 1000, 1), 180);
+  assert.equal(followingEntranceMs({start:1000,end:5000}, 1060, 1000, 1), 20);
+  assert.equal(followingEntranceMs({start:1000,end:5000}, 1060, 1063, 1), 0);
+  assert.equal(followingEntranceMs({start:1000,end:5000}, undefined, 1000, 1), 180);
+  assert.equal(fast.words[1].start, 1060);
+});
