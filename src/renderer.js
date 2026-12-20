@@ -62,6 +62,7 @@
     bootstrapped: false,
     reflowLocked: false,
     lyricLayout: 'center',
+    keepSungHighlight: false,
     windowActive: true,
     ignoreLayoutClickUntil: 0,
     refreshSeq: 0,
@@ -931,9 +932,19 @@
     return total > 0 ? clamp(done / total, 0, 1) : 0;
   }
 
+  function updateSungHighlight(tok, position) {
+    // Recompute from the current clock, not from a history of seen words.
+    // Retained colour never marks the word actively singing (scale/scroll).
+    const sung = ui.keepSungHighlight && ui.lineMode === 'active' && position >= tok.end;
+    if (sung === !!tok.sung) return;
+    tok.sung = sung;
+    tok.el.classList.toggle('is-sung', sung);
+  }
+
   function updateKaraoke(position, force = false) {
     for (const tok of ui.tokens) {
       if (!tok.el) continue;
+      if (ui.keepSungHighlight || tok.sung) updateSungHighlight(tok, position);
       if (ui.lineMode !== 'active') {
         if (tok.active || force) {
           tok.el.classList.remove('is-active');
@@ -1656,6 +1667,10 @@
 
   function applySettings(settings) {
     if (!settings) return;
+    if (typeof settings.keepSungHighlight === 'boolean' && settings.keepSungHighlight !== ui.keepSungHighlight) {
+      ui.keepSungHighlight = settings.keepSungHighlight;
+      if (ui.mode === 'ready') updateKaraoke(lyricPosition());
+    }
     if (BACKDROP_PRESETS.has(settings.backdrop)) {
       document.body.dataset.backdrop = settings.backdrop;
     }

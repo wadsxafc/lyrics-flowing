@@ -76,6 +76,7 @@ let windowState = {
   autoUpdate: true, lastUpdateCheck: 0,
   backdrop: 'soft',
   lyricLayout: 'center',
+  keepSungHighlight: false,
   coverPans: {},
 };
 
@@ -294,6 +295,7 @@ function loadWindowState() {
       windowState.lyricLayout = LYRIC_LAYOUT_PRESETS.has(parsed.lyricLayout)
         ? parsed.lyricLayout
         : 'center';
+      windowState.keepSungHighlight = parsed.keepSungHighlight === true;
       windowState.coverPans = coverPositions.normalizeCoverPositions(parsed.coverPans);
     }
   } catch {
@@ -849,6 +851,7 @@ function settingsPayload() {
   return {
     backdrop: windowState.backdrop,
     lyricLayout: windowState.lyricLayout,
+    keepSungHighlight: windowState.keepSungHighlight,
   };
 }
 
@@ -864,6 +867,13 @@ function setLyricLayout(layout) {
   if (!LYRIC_LAYOUT_PRESETS.has(layout)) return;
   if (windowState.lyricLayout === layout) return;
   windowState.lyricLayout = layout;
+  saveWindowState();
+  sendToRenderer('settings:state', settingsPayload());
+}
+
+function setKeepSungHighlight(enabled) {
+  if (typeof enabled !== 'boolean' || windowState.keepSungHighlight === enabled) return;
+  windowState.keepSungHighlight = enabled;
   saveWindowState();
   sendToRenderer('settings:state', settingsPayload());
 }
@@ -925,6 +935,8 @@ function buildWindowMenu() {
         label, type:'radio', checked:windowState.lyricLayout === layout, click:() => setLyricLayout(layout),
       })),
     },
+    { label:'唱过的字保持高亮', type:'checkbox', checked:windowState.keepSungHighlight,
+      click:item => setKeepSungHighlight(item.checked) },
     ...(songKey ? [{ type:'separator' }, {
       label: '本曲歌词',
       submenu: [

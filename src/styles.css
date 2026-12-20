@@ -243,7 +243,7 @@ body.is-idle .lyrics-layer {
   opacity: 0;
   /* Extend the clip vertically past the line box so descenders (g/y/q) are
      painted, while the horizontal edge still sweeps with --p. */
-  clip-path: inset(-0.5em calc(100% - var(--p, 0%)) -0.5em 0);
+  clip-path: inset(-0.5em calc(100% - var(--sung-progress, var(--p, 0%))) -0.5em 0);
   transition: opacity 0.08s ease-out;
 }
 
@@ -274,6 +274,12 @@ body[data-lyric-layout="edge"] .compact-lyric {
 .compact-lyric .token-float, .compact-lyric .token-text,
 .compact-lyric .token.is-active .token-text { transform: none; animation-name: none; max-width: 100%; }
 .compact-lyric .txt { white-space: normal; overflow-wrap: anywhere; }
+
+/* A finished word keeps only its ink, never the active scale of a sung cue. */
+.token.is-sung .txt.fill {
+  --sung-progress: 100%;
+  opacity: 1;
+}
 
 /* Status / idle typography. Still the same lyric layer and the same token system. */
 .message-sub {
