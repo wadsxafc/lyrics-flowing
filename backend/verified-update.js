@@ -147,11 +147,11 @@ function managedInstall(platform, arch, packaged, exe, local, commit, expected, 
 }
 
 class Updater extends EventEmitter {
-  constructor({current, installed, get, cache, mark=internetMark, open, reveal, quit, handoffMs=18000, now=Date.now, enabled=true,lastChecked=0, save=()=>{}}) {
-    super();Object.assign(this,{current,installed,get,cache,mark,open,revealFile:reveal,quit,handoffMs,now,enabled,lastChecked,save});
+  constructor({current, installed, get, cache, mark=internetMark, open, reveal, copyFolder, quit, handoffMs=18000, now=Date.now, enabled=true,lastChecked=0, save=()=>{}}) {
+    super();Object.assign(this,{current,installed,get,cache,mark,open,revealFile:reveal,copyFolder,quit,handoffMs,now,enabled,lastChecked,save});
     this.state={phase:'idle',latest:'',percent:0};this.job=null;this.ready=null;this.ctrl=null;this.installing=false;this.handoff=null;this.stopped=false;
   }
-  stateTo(phase,fields={}){this.state={...this.state,phase,error:'',...fields};this.emit('state',this.state);}
+  stateTo(phase,fields={}){this.state={...this.state,phase,error:'',folderCopied:false,...fields};this.emit('state',this.state);}
   async prune(keep) {
     for(const entry of await listOwned(this.cache,plainDir))
       if(entry.dir!==keep) await discard(this.cache,entry,plainDir).catch(()=>{});
@@ -190,7 +190,7 @@ class Updater extends EventEmitter {
   }
   get canInstall(){return this.installed&&!this.installing&&!this.handoff&&!this.stopped&&!this.job&&!!this.ready;}
   get canReveal(){return this.installed&&!this.installing&&!this.stopped&&!this.job&&!!this.ready&&
-    ['shell-error','shell-pending','shell-late','folder-shown'].includes(this.state.phase);}
+    ['shell-error','shell-pending','shell-late','folder-shown','folder-copied'].includes(this.state.phase);}
   async revalidate({release,target}) {
     // A withdrawn/replaced asset is neither opened nor selected in Explorer.
     const fresh=await metadata(this.get,this.current,AbortSignal.timeout(15000));
@@ -198,7 +198,12 @@ class Updater extends EventEmitter {
     await plainDir(this.cache);await plainDir(path.dirname(target));await verify(target,release);
     await this.mark(target,release);
   }
-  async reveal() {
+  reveal() {return this.fallback(p=>this.revealFile(p),'folder-shown');}
+  copyVerifiedFolder() {
+    if(typeof this.copyFolder!=='function')return Promise.resolve(false);
+    return this.fallback(p=>this.copyFolder(path.dirname(p)),'folder-copied');
+  }
+  async fallback(action,done) {
     if(!this.canReveal)return false;
     this.installing=true;const ready=this.ready;
     try {await this.revalidate(ready);}
@@ -206,9 +211,11 @@ class Updater extends EventEmitter {
     finally {this.installing=false;}
     if(this.stopped)return false;
     try {
-      this.revealFile(ready.target);
-      // Do not replace a live launch warning with a less specific status.
-      if(!this.handoff)this.stateTo('folder-shown');
+      action(ready.target);
+      // Copy is literal folder text; it neither joins a pending Shell call nor
+      // changes the original handoff's exit/acceptance result.
+      if(!this.handoff)this.stateTo(done);
+      else if(done==='folder-copied')this.stateTo(this.state.phase,{folderCopied:true});
       return true;
     } catch {
       if(!this.handoff)this.stateTo('shell-error');

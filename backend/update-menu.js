@@ -47,7 +47,7 @@ function attachUpdater({electron,refresh,notify,quit,prefs,save,disabledForRun=f
   const id=readIdentity(exe);
   const installed=!disabledForRun&&managedInstall(process.platform,process.arch,app.isPackaged,exe,local,id.commit,id.expected,id.marker);
   const updater=new Updater({current,installed,get:installed?chromeGet(net,session.fromPartition('floating-lyrics-official-updates',{cache:false})):undefined,
-    cache:local?path.join(local,'FloatingLyrics-UpdateCache'):null,open:p=>shell.openPath(p),reveal:p=>shell.showItemInFolder(p),quit,enabled:prefs.enabled,lastChecked:prefs.lastChecked,save});
+    cache:local?path.join(local,'FloatingLyrics-UpdateCache'):null,open:p=>shell.openPath(p),reveal:p=>shell.showItemInFolder(p),copyFolder:p=>clipboard.writeText(p),quit,enabled:prefs.enabled,lastChecked:prefs.lastChecked,save});
   const timers=[];let notice='',asking=false;
   updater.on('state',s=>{refresh();if(s.phase==='ready'&&s.latest!==notice){notice=s.latest;notify(s.latest);}});
   if(installed){
@@ -73,12 +73,15 @@ function attachUpdater({electron,refresh,notify,quit,prefs,save,disabledForRun=f
         'shell-error':'Windows 未打开安装包 · 浮词仍在运行',
         'shell-pending':'Windows 暂未确认打开 · 请先查看系统提示',
         'shell-late':'Windows 已回应 · 请处理系统提示；如需退出可关闭浮词窗口',
-        'folder-shown':'已显示安装包 · 浮词仍在运行'};
+        'folder-shown':'已请求资源管理器显示安装包','folder-copied':'已复制安装包所在文件夹路径'};
       const updates=[];
       if(installed) {
-        updates.push({label:labels[s.phase]||'尚未检查',enabled:false});
+        updates.push({label:(labels[s.phase]||'尚未检查')+(s.folderCopied?' · 已复制文件夹路径':''),enabled:false});
         if(updater.canInstall)updates.push({label:(s.phase==='ready'?'安装 ':'重试安装 ')+s.latest+' 并重启…',click:()=>void restart()});
-        if(updater.canReveal)updates.push({label:'在文件夹中显示已校验安装包',click:()=>void updater.reveal()});
+        if(updater.canReveal) {
+          updates.push({label:'在文件夹中显示已校验安装包',click:()=>void updater.reveal()});
+          updates.push({label:'复制安装包所在文件夹路径',click:()=>void updater.copyVerifiedFolder()});
+        }
         updates.push({label:'检查并下载更新',enabled:!updater.job&&!updater.installing&&!updater.handoff&&s.phase!=='ready',click:()=>void updater.check()});
         updates.push({label:'自动检查并下载',type:'checkbox',checked:updater.enabled,click:i=>updater.setEnabled(i.checked)});
       }else updates.push({label:'非正式安装目录 · 不会自动安装',enabled:false});

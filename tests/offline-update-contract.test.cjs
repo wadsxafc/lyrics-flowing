@@ -120,6 +120,38 @@ test('Shell timeout never retries or quits late, but offers an explicitly verifi
  assert.equal(await f.app.install(),false,'an acknowledged late request may still be open');
 });
 
+test('verified folder text can be copied without Shell even while the initial open is pending',async t=>{
+ const f=await setup(t);const open=later();const folderText=[];
+ f.app.handoffMs=10;
+ f.app.open=()=>{f.stats.open++;return open.promise;};
+ f.app.revealFile=()=>assert.fail('copy must not use Explorer or the Shell handoff');
+ f.app.copyFolder=p=>folderText.push(p);
+ await f.app.check();const target=f.app.ready.target;
+ assert.equal(await f.app.copyVerifiedFolder(),false,'no fallback until a genuine OS handoff issue');
+ assert.equal(await f.app.install(),false);assert.equal(f.app.state.phase,'shell-pending');
+ assert.deepEqual(folderText,[]);assert.equal(await f.app.copyVerifiedFolder(),true);
+ assert.deepEqual(folderText,[path.dirname(target)],'clipboard gets only the directory, not executable text');
+ assert.equal(f.stats.meta,3);assert.equal(f.stats.data,1);
+ assert.equal(f.stats.marked.at(-1),target);assert.equal(f.stats.marked.length,3);
+ assert.equal(f.app.state.phase,'shell-pending');assert.equal(f.app.state.folderCopied,true);
+ assert.equal(f.stats.open,1);assert.equal(f.stats.quit,0);
+ assert.equal(await f.app.install(),false,'do not retry a possibly live handoff');
+ open.resolve('');await nextTurn();
+ assert.equal(f.app.state.phase,'shell-late');assert.equal(f.stats.quit,0);
+});
+
+test('withheld, altered, or unmarked packages do not yield a clipboard location',async t=>{
+ for(const failure of ['withdrawn','changed bytes','missing zone']){
+  const f=await setup(t,{denyOpen:true});const copies=[];
+  f.app.copyFolder=p=>copies.push(p);await f.app.check();assert.equal(await f.app.install(),false);
+  if(failure==='withdrawn')f.raw.draft=true;
+  else if(failure==='changed bytes')await fs.writeFile(f.app.ready.target,Buffer.alloc(pe.length,1));
+  else f.app.mark=async()=>{throw Error('zone cannot be written');};
+  assert.equal(await f.app.copyVerifiedFolder(),false);assert.deepEqual(copies,[]);
+  assert.equal(f.stats.open,1);assert.equal(f.stats.quit,0);
+ }
+});
+
 test('late negative acknowledgement enables deliberate retry, with fresh metadata and OS marking',async t=>{
  const f=await setup(t);const open=later();
  f.app.handoffMs=10;
