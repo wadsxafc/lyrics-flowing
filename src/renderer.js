@@ -718,7 +718,6 @@
     style.setProperty('--spin', `${(token.spin * motion).toFixed(2)}deg`);
     if (followingMs !== null) {
       style.setProperty('--entry-scale', (1 - 0.22 * motion).toFixed(3));
-      style.setProperty('--entry-from-opacity', (1 - 0.45 * motion).toFixed(3));
     }
     // Keep the opening line and status messages exactly as before. Following
     // lines still move and settle, but all words start moving on their first frame.

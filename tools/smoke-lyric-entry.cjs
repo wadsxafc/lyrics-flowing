@@ -56,7 +56,9 @@ test('opening stays intact; later lines start moving immediately, with cue-accur
     return page.locator('#lyricsLayer .token').evaluateAll(nodes=>nodes.map(el=>{
       const css=getComputedStyle(el), txt=el.querySelector('.token-text');
       const fill=el.querySelector('.fill'), cs=getComputedStyle(fill);
-      return {text:el.querySelector('.base').textContent, later:el.classList.contains('is-following-line'),
+      const entry=el.getAnimations().find(a=>a.animationName?.startsWith('token-in'));
+      const opacityCurve=entry?.effect.getKeyframes().map(x=>[x.computedOffset,Number(x.opacity)]);
+      return {opacityCurve,text:el.querySelector('.base').textContent, later:el.classList.contains('is-following-line'),
         active:el.classList.contains('is-active'),instant:el.classList.contains('is-instant'),
         startScale:parseFloat(css.getPropertyValue('--entry-scale'))||0.78,
         delay:css.animationDelay,duration:parseFloat(css.animationDuration)*1000, animation:css.animationName,
@@ -75,6 +77,7 @@ test('opening stays intact; later lines start moving immediately, with cue-accur
   let tokens=await props(); assert.equal(tokens.length,1);
   assert.equal(tokens[0].later,false);
   assert.equal(tokens[0].animation,'token-in'); assert.ok(parseFloat(tokens[0].delay)>0);
+  assert.deepEqual(tokens[0].opacityCurve,[[0,.55],[.14,1],[1,1]],'song opener keeps its existing entrance');
   assert.ok(tokens[0].duration>=580&&tokens[0].duration<=740);
   assert.equal(await page.locator('#lyricsLayer').evaluate(el=>el.classList.contains('is-waiting')),true);
   await shot('first-line');
@@ -83,10 +86,12 @@ test('opening stays intact; later lines start moving immediately, with cue-accur
   // Previous line is still visible on its last beat, even for very close cues.
   await tick(1400); tokens=await props();
   assert.deepEqual(tokens.map(x=>x.text),['Tap','snap']);
-  assert.ok(tokens.every(x=>x.later && !x.instant && x.delay==='0s' && x.animation==='token-in' && x.duration===30));
+  assert.ok(tokens.every(x=>x.later && !x.instant && x.delay==='0s' && x.animation==='token-in-soft' && x.duration===30));
   assert.ok(tokens.every(x=>x.startScale>0.95&&x.startScale<1),'rapid notes keep just a little of the float');
   assert.deepEqual(tokens.map(x=>x.active),[true,false]);
   assert.deepEqual(tokens.map(x=>x.fill),['1','0']);
+  assert.deepEqual(tokens[0].opacityCurve,[[0,1],[.34,1],[1,1]],'sung token never fades in late');
+  assert.deepEqual(tokens[1].opacityCurve,[[0,0],[.34,1],[1,1]],'upcoming token uses the old reveal curve without dwell');
   assert.ok(tokens.every(x=>x.fillTime==='0s' && x.float==='token-bob'));
   await tick(1430);tokens=await props();
   assert.ok(tokens[0].clip>=45&&tokens[0].clip<=55);
@@ -102,6 +107,7 @@ test('opening stays intact; later lines start moving immediately, with cue-accur
   // Following a completed cue, an actual gap can still preview the next line.
   await tick(1600);tokens=await props();
   assert.equal(tokens[0].text,'Quiet'); assert.ok(tokens.every(x=>!x.active&&x.delay==='0s'&&x.duration===180));
+  assert.ok(tokens.every(x=>x.animation==='token-in-soft'));
   await tick(1700);assert.equal((await props())[0].active,true);
   await tick(1840);await shot('normal-word');
   // Paused forward/backward seeks are immediately accurate; no re-entry flash.
@@ -124,5 +130,5 @@ test('opening stays intact; later lines start moving immediately, with cue-accur
   await emit('lyrics',{songKey:'D',trackRevision:4,status:'none'});
   assert.ok((await props()).map(x=>x.text).join('').includes('没有同步歌词'));
   assert.deepEqual(errors,[]);
-  t.diagnostic('Observed 30 ms entry for two 60 ms KRC words, 27 ms for the next 80 ms line, 180 ms in a real rest; zero later-line hold. Synthetic media clock, real Chromium CSS.');
+  t.diagnostic('Observed 30 ms entry for two 60 ms KRC words, 27 ms for the next 80 ms line, 180 ms in a real rest; zero later-line hold. First-line 55% / 14% and later 0% / 34% opacity keyframes checked; active tokens are immediately opaque. Synthetic media clock, real Chromium CSS.');
 });

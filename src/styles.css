@@ -194,7 +194,7 @@ body.is-idle .lyrics-layer {
   transform-origin: 50% 50%;
   opacity: 0;
   z-index: var(--z, 1);
-  animation: token-in var(--in-dur, 0.82s) cubic-bezier(0.16, 0.84, 0.32, 1.12) var(--in-delay, 0s) both;
+  animation: var(--in-motion, token-in) var(--in-dur, 0.82s) cubic-bezier(0.16, 0.84, 0.32, 1.12) var(--in-delay, 0s) both;
   pointer-events: none;
 }
 
@@ -250,6 +250,10 @@ body.is-idle .lyrics-layer {
 .token.is-active .txt.fill {
   opacity: 1;
 }
+
+/* The older entrance reveal is cosmetic. This does not restart a delay
+   or add another fade to the word's timestamped colour layer. */
+.token.is-following-line { --in-motion: token-in-soft; }
 
 /* On subsequent lines the timestamped clip is already the colour transition.
    A second opacity fade would swallow fast notes. Keep the slight scale ease. */
@@ -320,6 +324,24 @@ body[data-lyric-layout="edge"] .compact-lyric {
       rotate(calc(var(--rot, 0deg) + var(--spin, 8deg)));
   }
   14% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1) rotate(var(--rot, 0deg));
+  }
+}
+
+/* Restore the 1.0.12 opacity envelope for following lines, without
+   restoring that version's word delays or changing transform interpolation.
+   A singing token supplies --entry-from-opacity: 1 even if entering. */
+@keyframes token-in-soft {
+  0% {
+    opacity: var(--entry-from-opacity, 0);
+    transform: translate(calc(-50% + var(--dx, 0px)), calc(-50% + var(--dy, 26px))) scale(var(--entry-scale, 0.78))
+      rotate(calc(var(--rot, 0deg) + var(--spin, 8deg)));
+  }
+  34% {
     opacity: 1;
   }
   100% {
