@@ -24,15 +24,19 @@ test('seeking backwards and duplicate timestamps select the original active lyri
   assert.equal(activeIndex([],0),-1);
 });
 
-const {followingEntranceMs} = require('../src/lyric-layout');
-test('later lines never change timestamps and adapt their motion to cue, line and speed', () => {
-  const fast = {start:1000, end:1300, words:[
-    {text:'hey', start:1000, end:1060}, {text:'ho', start:1060, end:1180}]};
-  assert.equal(followingEntranceMs(fast, 1350, 1000, 1), 30);
-  assert.equal(followingEntranceMs(fast, 1350, 1000, 2), 15);
-  assert.equal(followingEntranceMs({start:1000,end:5000}, 5000, 1000, 1), 180);
-  assert.equal(followingEntranceMs({start:1000,end:5000}, 1060, 1000, 1), 20);
-  assert.equal(followingEntranceMs({start:1000,end:5000}, 1060, 1063, 1), 0);
-  assert.equal(followingEntranceMs({start:1000,end:5000}, undefined, 1000, 1), 180);
-  assert.equal(fast.words[1].start, 1060);
+const {followingRevealMs} = require('../src/lyric-layout');
+test('the 34% white reveal reads fast words without changing any cue or shortening geometry', () => {
+  const fast = Object.freeze({text:'hey',start:1000,end:1060});
+  const next = Object.freeze({text:'ho',start:1060,end:1120});
+  const full = 640, fadeEnd = 0.34;
+  const revealBy = (token,start,position,rate) => Math.round(fadeEnd*followingRevealMs(full,token,start,position,rate));
+  assert.equal(revealBy(fast,1120,1000,1),30);
+  assert.equal(revealBy(fast,1120,1000,2),15);
+  assert.equal(revealBy(next,1120,1000,1),60,'an upcoming word uses the rest of the visible line as well');
+  assert.equal(revealBy(next,1120,1110,1),5);
+  assert.equal(revealBy(next,1120,1125,1),0);
+  const long = Object.freeze({text:'sustained',start:2000,end:2900});
+  assert.equal(followingRevealMs(full,long,3400,2000,1),full);
+  assert.equal(followingRevealMs(full,long,undefined,1950,1),full);
+  assert.equal(fast.start,1000);
 });

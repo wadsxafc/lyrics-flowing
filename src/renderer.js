@@ -696,12 +696,12 @@
     old.forEach((el) => el.remove());
   }
 
-  function makeTokenElement(token, schedule, instant, followingMs = null) {
+  function makeTokenElement(token, instant, revealMs = null) {
     const el = document.createElement('span');
     el.className = 'token';
     if (token.isHero) el.classList.add('is-hero');
     if (instant) el.classList.add('is-instant');
-    if (followingMs !== null) el.classList.add('is-following-line');
+    if (revealMs !== null) el.classList.add('is-following-line');
 
     const style = el.style;
     style.left = `${token.x.toFixed(2)}px`;
@@ -710,21 +710,14 @@
     style.setProperty('--fw', String(token.weight));
     style.setProperty('--rot', `${token.rot.toFixed(2)}deg`);
     style.setProperty('--z', String(token.z));
-    // A rapid note should not travel the same distance in two frames that
-    // a slow phrase travels in ten; shorten the movement as well as its time.
-    const motion = followingMs === null ? 1 : Math.min(1, followingMs / window.lyricLayoutTools.FOLLOWING_ENTRANCE_MAX_MS);
-    style.setProperty('--dx', `${(token.dx * motion).toFixed(2)}px`);
-    style.setProperty('--dy', `${(token.dy * motion).toFixed(2)}px`);
-    style.setProperty('--spin', `${(token.spin * motion).toFixed(2)}deg`);
-    if (followingMs !== null) {
-      style.setProperty('--entry-scale', (1 - 0.22 * motion).toFixed(3));
-    }
-    // Keep the opening line and status messages exactly as before. Following
-    // lines still move and settle, but all words start moving on their first frame.
-    const duration = followingMs === null ? token.inDur : followingMs / 1000;
-    const delay = followingMs === null ? token.inDelay + schedule : 0;
-    style.setProperty('--in-dur', `${duration.toFixed(3)}s`);
-    style.setProperty('--in-delay', `${delay.toFixed(3)}s`);
+    style.setProperty('--dx', `${token.dx.toFixed(2)}px`);
+    style.setProperty('--dy', `${token.dy.toFixed(2)}px`);
+    style.setProperty('--spin', `${token.spin.toFixed(2)}deg`);
+    // Only the opening/status retain their stagger. Later words start
+    // landing on their first frame, with the original per-word range.
+    style.setProperty('--in-dur', `${token.inDur.toFixed(3)}s`);
+    style.setProperty('--in-delay', revealMs === null ? `${token.inDelay.toFixed(3)}s` : '0s');
+    if (revealMs !== null) style.setProperty('--reveal-dur', `${revealMs.toFixed(1)}ms`);
     style.setProperty('--bob', `${token.bob.toFixed(2)}px`);
     style.setProperty('--wob', `${token.wob.toFixed(2)}deg`);
     style.setProperty('--bob-dur', `${token.bobDur.toFixed(2)}s`);
@@ -741,6 +734,9 @@
     const textEl = document.createElement('span');
     textEl.className = 'token-text';
 
+    const plainEl = document.createElement('span');
+    plainEl.className = 'token-plain';
+
     const baseEl = document.createElement('span');
     baseEl.className = 'txt base';
     baseEl.textContent = token.text;
@@ -750,7 +746,8 @@
     fillEl.setAttribute('aria-hidden', 'true');
     fillEl.textContent = token.text;
 
-    textEl.appendChild(baseEl);
+    plainEl.appendChild(baseEl);
+    textEl.appendChild(plainEl);
     textEl.appendChild(fillEl);
     floatEl.appendChild(textEl);
     el.appendChild(floatEl);
@@ -829,10 +826,11 @@
       lyricsLayer.appendChild(ui.caption);
       container = ui.caption;
     }
-    const followingMs = following ? window.lyricLayoutTools.followingEntranceMs(
-      line, ui.lines[lineIndex + 1]?.start, position, ui.playbackRate) : null;
+    const nextStart = ui.lines[lineIndex + 1]?.start;
     for (const token of laidOut) {
-      const built = makeTokenElement(token, 0, instant, followingMs);
+      const revealMs = following ? window.lyricLayoutTools.followingRevealMs(
+        token.inDur * 1000, token, nextStart, position, ui.playbackRate) : null;
+      const built = makeTokenElement(token, instant, revealMs);
       ui.tokens.push(built);
       container.appendChild(built.el);
     }
@@ -863,7 +861,7 @@
         message: true,
       });
       for (const token of laidOut) {
-        const built = makeTokenElement(token, 0, instant);
+        const built = makeTokenElement(token, instant);
         ui.tokens.push(built);
         lyricsLayer.appendChild(built.el);
       }
@@ -940,10 +938,19 @@
     tok.el.classList.toggle('is-sung', sung);
   }
 
+  function setKaraokeClip(tok, progress) {
+    if (progress === tok.lastProgress) return;
+    tok.textEl.style.setProperty('--p', progress);
+    tok.lastProgress = progress;
+  }
+
   function updateKaraoke(position, force = false) {
     for (const tok of ui.tokens) {
       if (!tok.el) continue;
       if (ui.keepSungHighlight || tok.sung) updateSungHighlight(tok, position);
+      // A small backwards clock correction can cross a word start without
+      // replacing the DOM. Hide stale ink now, even if opacity is easing.
+      if (position < tok.start && tok.lastProgress) setKaraokeClip(tok, '0%');
       if (ui.lineMode !== 'active') {
         if (tok.active || force) {
           tok.el.classList.remove('is-active');
@@ -954,13 +961,6 @@
       const isActive = position >= tok.start && position < tok.end;
       if (isActive) {
         if (!tok.active) {
-          if (ui.lineIndex > 0) {
-            // Activate the ink now, independent of the continuing outer motion.
-            // Long words still ease slightly larger; a rapid note has no hold.
-            const remaining = (tok.end - position) / ui.playbackRate;
-            tok.textEl.style.setProperty('--emphasis-time', `${Math.min(340, remaining * 0.2).toFixed(1)}ms`);
-            tok.el.style.setProperty('--entry-from-opacity', '1');
-          }
           tok.active = true;
           tok.el.classList.add('is-active');
           if (ui.caption) {
@@ -973,13 +973,13 @@
         // cues instead of one linear sweep across the whole token, so the colour
         // arrives on the exact syllable (including pauses inside a token).
         const p = tokenProgressAt(tok, position);
-        const progress = `${(p * 100).toFixed(2)}%`;
-        if (progress !== tok.lastProgress) {
-          tok.textEl.style.setProperty('--p', progress);
-          tok.lastProgress = progress;
-        }
+        setKaraokeClip(tok, `${(p * 100).toFixed(2)}%`);
       } else {
         if (tok.active) {
+          // The last animation frame can fall just before the word's end.
+          // That completed word fades from a full clip; the new word does
+          // not wait or borrow any of its time.
+          if (position >= tok.end) setKaraokeClip(tok, '100%');
           tok.active = false;
           tok.el.classList.remove('is-active');
         }

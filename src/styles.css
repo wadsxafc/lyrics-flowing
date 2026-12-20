@@ -173,7 +173,7 @@ body.is-idle .lyrics-layer {
   opacity: 1;
 }
 
-.lyrics-layer.is-waiting .token .token-text {
+.lyrics-layer.is-waiting .token .token-plain {
   opacity: 0.30;
 }
 
@@ -194,7 +194,8 @@ body.is-idle .lyrics-layer {
   transform-origin: 50% 50%;
   opacity: 0;
   z-index: var(--z, 1);
-  animation: var(--in-motion, token-in) var(--in-dur, 0.82s) cubic-bezier(0.16, 0.84, 0.32, 1.12) var(--in-delay, 0s) both;
+  --entry-ease: cubic-bezier(0.16, 0.84, 0.32, 1.12);
+  animation: var(--in-motion, token-in) var(--in-dur, 0.82s) var(--entry-ease) var(--in-delay, 0s) both;
   pointer-events: none;
 }
 
@@ -211,7 +212,13 @@ body.is-idle .lyrics-layer {
 .token-text {
   position: relative;
   display: inline-block;
-  transition: transform 0.34s cubic-bezier(0.2, 0.7, 0.3, 1), opacity 0.72s ease;
+  transition: transform 0.34s cubic-bezier(0.2, 0.7, 0.3, 1);
+}
+
+.token-plain {
+  display: block;
+  transition: opacity 0.72s ease;
+  animation: var(--reveal-motion, none) var(--reveal-dur, 0.82s) var(--entry-ease) both;
 }
 
 .token.is-active .token-text {
@@ -244,21 +251,23 @@ body.is-idle .lyrics-layer {
   /* Extend the clip vertically past the line box so descenders (g/y/q) are
      painted, while the horizontal edge still sweeps with --p. */
   clip-path: inset(-0.5em calc(100% - var(--sung-progress, var(--p, 0%))) -0.5em 0);
-  transition: opacity 0.08s ease-out;
+  transition: opacity 0.34s ease;
 }
 
-.token.is-active .txt.fill {
+.token.is-active .txt.fill,
+.token.is-sung .txt.fill {
+  opacity: 1;
+  /* Only the fade out eases. KRC/LRC clips start painting at their cue. */
+  transition-duration: 0s;
+}
+
+/* Land, bob, emphasize, and paint ink in separate layers. Revealing just
+   the warm-white text keeps the timestamped ink independent of the fade. */
+.token.is-following-line:not(.is-instant) {
+  --in-motion: token-land;
+  --reveal-motion: token-reveal;
   opacity: 1;
 }
-
-/* The older entrance reveal is cosmetic. This does not restart a delay
-   or add another fade to the word's timestamped colour layer. */
-.token.is-following-line { --in-motion: token-in-soft; }
-
-/* On subsequent lines the timestamped clip is already the colour transition.
-   A second opacity fade would swallow fast notes. Keep the slight scale ease. */
-.token.is-following-line .txt.fill { transition: none; }
-.token.is-following-line .token-text { transition-duration: var(--emphasis-time, 0.14s), 0s; }
 
 /* A readable fallback only for a line that cannot fit as scattered words. */
 .compact-lyric {
@@ -278,11 +287,11 @@ body[data-lyric-layout="edge"] .compact-lyric {
 .compact-lyric .token-float, .compact-lyric .token-text,
 .compact-lyric .token.is-active .token-text { transform: none; animation-name: none; max-width: 100%; }
 .compact-lyric .txt { white-space: normal; overflow-wrap: anywhere; }
+.compact-lyric .token-plain { animation: none; }
 
 /* A finished word keeps only its ink, never the active scale of a sung cue. */
 .token.is-sung .txt.fill {
   --sung-progress: 100%;
-  opacity: 1;
 }
 
 /* Status / idle typography. Still the same lyric layer and the same token system. */
@@ -319,8 +328,8 @@ body[data-lyric-layout="edge"] .compact-lyric {
    -------------------------------------------------------------------------- */
 @keyframes token-in {
   0% {
-    opacity: var(--entry-from-opacity, 0.55);
-    transform: translate(calc(-50% + var(--dx, 0px)), calc(-50% + var(--dy, 26px))) scale(var(--entry-scale, 0.78))
+    opacity: 0.55;
+    transform: translate(calc(-50% + var(--dx, 0px)), calc(-50% + var(--dy, 26px))) scale(0.78)
       rotate(calc(var(--rot, 0deg) + var(--spin, 8deg)));
   }
   14% {
@@ -332,22 +341,22 @@ body[data-lyric-layout="edge"] .compact-lyric {
   }
 }
 
-/* Restore the 1.0.12 opacity envelope for following lines, without
-   restoring that version's word delays or changing transform interpolation.
-   A singing token supplies --entry-from-opacity: 1 even if entering. */
-@keyframes token-in-soft {
+@keyframes token-land {
   0% {
-    opacity: var(--entry-from-opacity, 0);
-    transform: translate(calc(-50% + var(--dx, 0px)), calc(-50% + var(--dy, 26px))) scale(var(--entry-scale, 0.78))
+    transform: translate(calc(-50% + var(--dx, 0px)), calc(-50% + var(--dy, 26px))) scale(0.78)
       rotate(calc(var(--rot, 0deg) + var(--spin, 8deg)));
   }
-  34% {
-    opacity: 1;
-  }
   100% {
-    opacity: 1;
     transform: translate(-50%, -50%) scale(1) rotate(var(--rot, 0deg));
   }
+}
+
+/* Reach the full resting glyph opacity at 34%, as in the reference,
+   then let only the geometry continue settling. The inner glyph retains
+   its own 0.96 opacity, even if the cubic Bézier overshoots. */
+@keyframes token-reveal {
+  0% { opacity: 0; }
+  34%, 100% { opacity: 1; }
 }
 
 @keyframes token-bob {
@@ -385,6 +394,7 @@ body[data-lyric-layout="edge"] .compact-lyric {
 @media (prefers-reduced-motion: reduce) {
   .cover-img,
   .token,
+  .token-plain,
   .token-float,
   .message-sub {
     animation: none !important;
@@ -392,6 +402,17 @@ body[data-lyric-layout="edge"] .compact-lyric {
 
   .token {
     opacity: 1;
+  }
+
+  .token-text,
+  .token.is-active .token-text {
+    transform: none;
+    transition: none;
+  }
+
+  .token-plain,
+  .token .txt.fill {
+    transition: none;
   }
 
   .message-sub {
