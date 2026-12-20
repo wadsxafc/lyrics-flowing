@@ -21,6 +21,12 @@ $arp='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FiciFloatingLyri
 $reg=Get-ItemProperty -LiteralPath $arp
 Need ($reg.DisplayVersion -ceq $FromVersion -and $reg.InstallLocation -eq $root -and (Json $pack).version -ceq $FromVersion) 'The candidate per-user application is not installed.'
 Need (@(Probe-Engine $engine).Count -eq 0) 'Prior fixture engine is still running.'
+# Exercise the actual installed ownership receipt, not only CI's output manifest.
+$launcher=Join-Path $root 'FloatingLyrics.exe'
+$ownership=Json (Join-Path $root '.fici-program-files.json')
+$launcherEntry=$ownership.files.PSObject.Properties['FloatingLyrics.exe']
+Need ($null -ne $launcherEntry) 'Setup omitted the root launcher from its installed ownership manifest.'
+Need ($launcherEntry.Value -ceq (Sha $launcher)) 'Setup recorded the wrong root launcher digest.'
 $asset=Join-Path $Dist ("FloatingLyrics-"+$NextVersion+"-win64-Setup.exe")
 $manifest=Json (Join-Path $Dist 'next-engine-manifest.json')
 $sha=Sha $asset

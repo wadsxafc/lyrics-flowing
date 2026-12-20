@@ -109,17 +109,25 @@ def main():
             (tmp / name).write_text((HERE / name).read_text(encoding="utf-8-sig"), encoding="utf-8-sig")
         rows, dirs = unpack(args.archive, tmp, args.expected_commit)
         macros(tmp, rows, dirs)
-        ownership = tmp / ".fici-program-files.json"
-        ownership.write_bytes((json.dumps({"family": "wadsxafc/lyrics-flowing/windows-x64", "sourceCommit": args.expected_commit, "files": rows}, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8"))
-        own_sha = sha(ownership)
+        # The detached updater verifies the root launcher against the installed
+        # ownership manifest, not the separate build/CI manifest.
         subprocess.run([tool, "launcher.nsi"], cwd=tmp, check=True)
+        launcher = tmp / "FloatingLyrics.exe"
+        with launcher.open("rb") as f:
+            if f.read(2) != b"MZ":
+                raise ValueError("compiled launcher is not a PE executable")
+        launcher_sha = sha(launcher)
+        ownership = tmp / ".fici-program-files.json"
+        ownership_rows = {**rows, "FloatingLyrics.exe": launcher_sha}
+        ownership.write_bytes((json.dumps({"family": "wadsxafc/lyrics-flowing/windows-x64", "sourceCommit": args.expected_commit, "files": ownership_rows}, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8"))
+        own_sha = sha(ownership)
         define = "/D" if Path(tool).suffix.lower() == ".exe" else "-D"
         subprocess.run([tool, define+"APP_COMMIT="+args.expected_commit, define+"OWNERSHIP_SHA="+own_sha, "installer.nsi"], cwd=tmp, check=True)
         for f in (SETUP, "FloatingLyrics.exe"):
             assert (tmp / f).read_bytes()[:2] == b"MZ", f
         shutil.copyfile(tmp / SETUP, args.out / SETUP)
         rows[".fici-program-files.json"] = own_sha
-        rows["FloatingLyrics.exe"] = sha(tmp / "FloatingLyrics.exe")
+        rows["FloatingLyrics.exe"] = launcher_sha
         rows["build-info.json"] = sha(tmp / "build-info.json")
         setup_digest = sha(args.out / SETUP)
         (args.out / "setup-sha256.txt").write_text(f"{setup_digest} *{SETUP}\n", encoding="ascii")
