@@ -1,4 +1,9 @@
-[CmdletBinding()]param([Parameter(Mandatory)][string]$Dist,[string]$FromVersion='1.0.15',[string]$NextVersion='1.0.16')
+[CmdletBinding()]param(
+ [Parameter(Mandatory)][string]$Dist,
+ [string]$FromVersion='1.0.15',
+ [string]$NextVersion='1.0.16',
+ [string]$EvidenceDirectory
+)
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 function Need([bool]$ok,[string]$why){if(-not $ok){throw $why}}
@@ -20,8 +25,43 @@ Need (($reg.DisplayVersion -ceq $FromVersion) -and ($reg.InstallLocation -eq $ro
 Need ((@(ProbeProcesses $engine)).Count -eq 0) 'Prior fixture engine is still running.'
 $asset=Join-Path $Dist ("FloatingLyrics-"+$NextVersion+"-win64-Setup.exe");$manifest=Get-Content -LiteralPath (Join-Path $Dist 'next-engine-manifest.json') -Raw | ConvertFrom-Json
 $hash=Sha $asset; Need ($manifest.setupSHA256 -ieq $hash) 'Synthetic next package must match its separate CI manifest.'
-$state=Join-Path ([IO.Path]::GetTempPath()) ('floating-menu-e2e-'+[guid]::NewGuid().ToString('n'))
+$state=if($EvidenceDirectory){$EvidenceDirectory}else{Join-Path ([IO.Path]::GetTempPath()) ('floating-menu-e2e-'+[guid]::NewGuid().ToString('n'))}
+Need (-not (Test-Path -LiteralPath $state)) 'Forward bridge requires a fresh evidence directory.'
 [void][IO.Directory]::CreateDirectory($state)
+# Use the same original standard-user process and desktop as before. Only the
+# Shell/open call may block on Windows UI; put its wait on a bounded QA channel.
+# An expired request fails the test, never dismisses a prompt or retries.
+Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.Threading;
+using System.Threading.Tasks;
+
+public static class QAFloatingShellOpen {
+    public static Process Open(ProcessStartInfo options, int milliseconds) {
+        var request = new TaskCompletionSource<Process>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var shell = new Thread(() => {
+            try { request.SetResult(Process.Start(options)); }
+            catch (Exception error) { request.SetException(error); }
+        }) { IsBackground = true };
+        shell.SetApartmentState(ApartmentState.STA);
+        shell.Start();
+        return WaitForAcknowledgement(request.Task, milliseconds);
+    }
+
+    public static Process WaitForAcknowledgement(Task<Process> pending, int milliseconds) {
+        try { return pending.WaitAsync(TimeSpan.FromMilliseconds(milliseconds)).GetAwaiter().GetResult(); }
+        catch (TimeoutException) {
+            // Release only a late handle, never close the setup program or its UI.
+            _ = pending.ContinueWith(result => {
+                if (result.IsCompletedSuccessfully) result.Result?.Dispose();
+                else if (result.IsFaulted) _ = result.Exception;
+            }, TaskScheduler.Default);
+            throw;
+        }
+    }
+}
+'@
 $jsFile=Join-Path $state 'drive.cjs';$broker=Join-Path $state 'normal-shell-open.ps1';$config=Join-Path $state 'config.json'
 @'
 'use strict';
@@ -124,6 +164,7 @@ function Phase($name,$argsForLog=@{}){
   foreach($k in $argsForLog.Keys){$row[$k]=$argsForLog[$k]}
   [IO.File]::AppendAllText((Join-Path $StateDir 'broker-phases.jsonl'),(($row|ConvertTo-Json -Compress)+[Environment]::NewLine),$utf8)
 }
+$installer=$null
 try {
   Phase 'entered' @{session=(Get-Process -Id $PID).SessionId;userInteractive=[Environment]::UserInteractive}
   $c=Get-Content -LiteralPath $Config -Raw | ConvertFrom-Json
@@ -141,7 +182,7 @@ try {
   # and all OS security/signer prompts remain in force. No elevation or forced UI clicks.
   $start.Arguments='/S'
   Phase 'before-Windows-Shell'
-  $installer=[Diagnostics.Process]::Start($start)
+  $installer=[QAFloatingShellOpen]::Open($start,45000)
   if ($null -eq $installer) { throw 'Shell has not returned an installer handle.' }
   Phase 'after-Windows-Shell' @{pid=$installer.Id}
   Out-Result 'shell-accepted.json' @{method='Windows Shell/open';pid=$installer.Id}
@@ -149,8 +190,13 @@ try {
   Out-Result 'setup-exit.json' @{code=$installer.ExitCode}
 } catch {
   $inner=$_.Exception.InnerException
-  $code=if($inner -is [ComponentModel.Win32Exception]){$inner.NativeErrorCode}elseif($_.Exception -is [ComponentModel.Win32Exception]){$_.Exception.NativeErrorCode}else{$null}
-  Out-Result 'shell-denied.json' @{message=$_.Exception.Message;hresult=$_.Exception.HResult;win32=$code}
+  $cause=if($inner){$inner}else{$_.Exception}
+  $code=if($cause -is [ComponentModel.Win32Exception]){$cause.NativeErrorCode}else{$null}
+  $ackTimedOut=$null -eq $installer -and $cause -is [TimeoutException]
+  Phase 'handoff-not-completed' @{ackTimedOut=$ackTimedOut;win32=$code}
+  Out-Result 'shell-denied.json' @{message=$cause.Message;hresult=$cause.HResult;win32=$code;ackTimedOut=$ackTimedOut}
+} finally {
+  if($null -ne $installer){$installer.Dispose()}
 }
 '@ | Set-Content -LiteralPath $broker -Encoding utf8NoBOM
 @{fromVersion=$FromVersion; nextVersion=$NextVersion; stateDir=$state; asset=$asset; sha256=$hash; engine=$engine; size=(Get-Item -LiteralPath $asset).Length; broker=$broker} | ConvertTo-Json -Compress | Set-Content -LiteralPath $config -Encoding utf8NoBOM
@@ -180,9 +226,12 @@ try {
      if(Test-Path -LiteralPath $transcript -PathType Leaf){Get-Content -LiteralPath $transcript -Tail 30}
  }
 }
-Until { (Test-Path (Join-Path $state 'setup-exit.json')) -or (Test-Path (Join-Path $state 'shell-denied.json')) } 205000 'No installer completion; OS UI was not bypassed.'
-if(Test-Path (Join-Path $state 'shell-denied.json')){throw ('Windows Shell refused or required user action: '+[IO.File]::ReadAllText((Join-Path $state 'shell-denied.json')))}
-Need ((Get-Content (Join-Path $state 'setup-exit.json') -Raw|ConvertFrom-Json).code -eq 0) 'Synthetic-next Setup returned nonzero.'
+# The broker has returned; no background process will write a missing receipt.
+$denied=Join-Path $state 'shell-denied.json'
+$setupExit=Join-Path $state 'setup-exit.json'
+if(Test-Path -LiteralPath $denied){throw ('Windows Shell did not complete normally: '+[IO.File]::ReadAllText($denied))}
+Need (Test-Path -LiteralPath $setupExit -PathType Leaf) 'The broker finished without an installer-exit receipt.'
+Need ((Get-Content -LiteralPath $setupExit -Raw|ConvertFrom-Json).code -eq 0) 'Synthetic-next Setup returned nonzero.'
 $reg=Get-ItemProperty -LiteralPath $arp; $build=Get-Content (Join-Path $root 'build-info.json') -Raw|ConvertFrom-Json
 Need ($reg.DisplayVersion -ceq $NextVersion -and $reg.InstallLocation -eq $root -and $build.version -ceq $NextVersion -and (Get-Content $pack -Raw|ConvertFrom-Json).version -ceq $NextVersion) 'Setup returned but installed version or registration did not really advance.'
 if($manifest.PSObject.Properties['appCommit']){Need ($build.commit -ceq $manifest.appCommit) 'The installed source does not match the synthetic build.'}

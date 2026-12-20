@@ -14,6 +14,10 @@ function Require([bool]$Check, [string]$What) {
     if (-not $Check) { throw $What }
 }
 
+function Write-Stage([string] $Phase) {
+    "[{0:o}] QA stage: {1}" -f [DateTime]::UtcNow,$Phase
+}
+
 function Is-Administrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = [Security.Principal.WindowsPrincipal]::new($identity)
@@ -147,6 +151,7 @@ function Run-StandardUserChecks {
     $oldSetup = Join-Path $Dist "FloatingLyrics-$FromVersion-win64-Setup.exe"
     $setup = Join-Path $Dist "FloatingLyrics-$ToVersion-win64-Setup.exe"
     $reference = Get-Content -LiteralPath (Join-Path $Dist 'engine-manifest.json') -Raw | ConvertFrom-Json
+    Write-Stage 'verify setup bytes and fresh standard-user profile'
     $old = @{
         '1.0.13' = @('9cab7df509a206ee1aaa518606322ff4a767bf9f160a2ddbc00d5dc45c8bbaf8', 101670610, 'c1d692c9b12fc34a4541f715b7d2c1b9d6cc5ecc')
         '1.0.14' = @('4261a9f6ccfa1ebd5d2f350c87b306c5e42e52a89c14f547abaa1b1871e2e1e0', 101679664, 'e0f064b61adfe3f64a79f99a3fa0a838806d6200')
@@ -161,12 +166,14 @@ function Run-StandardUserChecks {
     [void][IO.Directory]::CreateDirectory($root)
     [IO.File]::WriteAllText($outside, 'Unknown leftover: keep this file in place.')
     $outsideHash = (Get-FileHash -LiteralPath $outside).Hash
+    Write-Stage 'unknown directory refusal: start candidate Setup'
     Require ((Invoke-Native $setup '/S' 150) -ne 0) 'Setup silently adopted an unknown directory.'
     Require ((Get-FileHash -LiteralPath $outside).Hash -eq $outsideHash -and (-not (Test-Path -LiteralPath $arp))) 'Unknown installation was touched or registered.'
     [IO.File]::Delete($outside)
     [IO.Directory]::Delete($root, $false) # empty-check; never recurse
     'PASS: unknown uninstall residue was neither adopted nor erased.'
 
+    Write-Stage "fresh install of pinned legacy $FromVersion"
     Require ((Invoke-Native $oldSetup '/S' 150) -eq 0) 'Installation of the actual legacy release failed.'
     $before = Get-ItemProperty -LiteralPath $arp
     Require ($before.DisplayVersion -ceq $FromVersion -and $before.InstallLocation -eq $root -and $before.UninstallString -ceq ('"' + $uninstall + '"')) 'The legacy Windows registration did not point to its expected fixed target.'
@@ -235,6 +242,7 @@ public static class QAFloatingLyricsDirectory {
     try {
         $denied = [QAFloatingLyricsDirectory]::Probe($root,0x10000,$dirFlags) # DELETE access required for rename; never rename or delete.
         Require ($denied -eq 32) "Lock witness mismatch: a DELETE-access-only open returned $denied instead of a sharing violation."
+        Write-Stage 'directory sharing violation: start candidate Setup'
         $code = Invoke-Native $setup '/S' 175
         Require ($code -eq 32) "Installer did not return its explicit busy code for a genuinely locked directory (exit $code)."
         Require-OldFiles 'a directory sharing violation'
@@ -248,6 +256,7 @@ public static class QAFloatingLyricsDirectory {
         try {
             $denied = [QAFloatingLyricsDirectory]::Probe($engine,0x40000000,128) # GENERIC_WRITE attempt with no data modification.
             Require ($denied -eq 32) "Engine write probe returned $denied instead of sharing violation 32."
+            Write-Stage 'installed engine file lock: start candidate Setup'
             $code = Invoke-Native $setup '/S' 175
             Require ($code -eq 32) "Setup did not refuse a genuinely locked installed engine file (exit $code)."
             Require-OldFiles 'an executable-file sharing violation'
@@ -261,6 +270,7 @@ public static class QAFloatingLyricsDirectory {
         $oldStateBytes = [IO.File]::ReadAllBytes($windowState)
         $oldLog = Join-Path $appProfile 'logs\main.log'
         try {
+            Write-Stage 'launch and hide the actual pinned 1.0.14 renderer'
             $oldLauncher = Start-Process -FilePath $exe -ArgumentList '--demo --verbose' -PassThru -WindowStyle Hidden
             Wait-For {
                 $children = @(Get-FixtureEngine $engine | Where-Object { $_.ParentProcessId -eq $oldLauncher.Id })
@@ -277,6 +287,7 @@ public static class QAFloatingLyricsDirectory {
             Wait-For { -not [QAFloatingLyricsDirectory]::IsWindowVisible($oldHwnd) } 10 'Unable to establish the hidden-window legacy fixture.'
             $realGuard = [Threading.Mutex]::OpenExisting('Local\FiciFloatingLyrics_InstalledSession')
             $realGuard.Dispose() # only the original launcher now holds the guard
+            Write-Stage 'running legacy app: start candidate Setup'
             $code = Invoke-Native $setup '/S' 175
             Require ($code -eq 32) "Setup did not refuse the genuinely running, hidden installed legacy app (exit $code)."
             $again = @(Get-FixtureEngine $engine | Where-Object { $_.ProcessId -eq $oldChild.ProcessId })
@@ -304,7 +315,9 @@ public static class QAFloatingLyricsDirectory {
 
     # No call to the legacy uninstaller. An ordinary user detects the legacy registered app
     # and upgrades it directly in one Setup invocation.
+    Write-Stage "direct $FromVersion to $ToVersion installation"
     Require ((Invoke-Native $setup '/S' 195) -eq 0) 'Direct upgrade failed; no uninstall or target cleanup is allowed.'
+    Write-Stage 'verify the receipt, installed file digests and profile data'
     $reg = Get-ItemProperty -LiteralPath $arp
     Require ($reg.DisplayVersion -ceq $ToVersion -and $reg.InstallLocation -eq $root -and $reg.UninstallString -ceq ('"' + $uninstall + '"')) 'The updated uninstall entry points to the wrong version or location.'
     Require ((Get-Content -Raw -LiteralPath $info | ConvertFrom-Json).version -ceq $ToVersion) 'Build-info did not advance.'
@@ -370,6 +383,7 @@ child.once('close',code=>{
     $savedAsNode = [Environment]::GetEnvironmentVariable('ELECTRON_RUN_AS_NODE','Process')
     try {
         $env:ELECTRON_RUN_AS_NODE = '1'
+        Write-Stage 'installed updater identity and embedded Python timing'
         Require ((Invoke-Native $engine ('"' + $probe + '"') 45) -eq 0) 'Installed engine failed its native updater-identity or actual packaged Python stdout/clock parser probe.'
     } finally {
         [Environment]::SetEnvironmentVariable('ELECTRON_RUN_AS_NODE',$savedAsNode,'Process')
@@ -386,6 +400,7 @@ child.once('close',code=>{
     $launcher = $null
     try {
         $env:ELECTRON_RUN_AS_NODE = '1'
+        Write-Stage 'start the upgraded real Electron GUI and verify retained state'
         $launcher = Start-Process -FilePath $exe -ArgumentList '--demo --verbose' -PassThru -WindowStyle Hidden
         Wait-For {
             if (-not (Test-Path -LiteralPath $log)) { return $false }
@@ -420,7 +435,12 @@ child.once('close',code=>{
     Require ($afterState.lyricLayout -eq 'edge' -and $afterState.backdrop -eq 'soft' -and $afterState.coverPans.'demo:cover'.x -eq 31.25) 'A real restart lost the preferences/crop.'
     foreach ($p in @($lyricsFile,$offsetFile)) { Require ((Get-FileHash -LiteralPath $p).Hash -eq $profileHashes[$p]) 'A real restart lost local lyrics/alignment data.' }
     'PASS: the upgraded real Electron renderer launched and retained user-owned state.'
-    if ($FromVersion -ceq '1.0.14') { & (Join-Path $Dist 'test_update_menu_e2e.ps1') -Dist $Dist -FromVersion $ToVersion -NextVersion '1.0.16' }
+    if ($FromVersion -ceq '1.0.14') {
+        Write-Stage 'forward bridge: verified automatic download, then ordinary Windows Shell/open'
+        $bridgeEvidence = @{}
+        if ($StandardUserWorker) { $bridgeEvidence.EvidenceDirectory = Join-Path $ResultDirectory 'forward-bridge' }
+        & (Join-Path $Dist 'test_update_menu_e2e.ps1') -Dist $Dist -FromVersion $ToVersion -NextVersion '1.0.16' @bridgeEvidence
+    }
 }
 
 if ($StandardUserWorker) {
@@ -467,10 +487,28 @@ try {
     Require ($LASTEXITCODE -eq 0) 'Could not grant the isolated account write access to results.'
     $workerFile = Join-Path $stage 'test_windows.ps1'
     $workerArguments = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', ('"' + $workerFile + '"'), '-Dist', ('"' + $stage + '"'), '-StandardUserWorker', '-FromVersion', $FromVersion, '-ToVersion', $ToVersion, '-ResultDirectory', ('"' + $result + '"'))
-    $workerExit = Invoke-WithoutInheritedProfile (Get-Process -Id $PID).Path $workerArguments $stage $user $password
+    $workerExit = $null
     $testResult = Join-Path $result 'native-setup-result.txt'
-    Require (Test-Path -LiteralPath $testResult) 'The standard-user worker did not write a result.'
-    Get-Content -LiteralPath $testResult
+    try {
+        $workerExit = Invoke-WithoutInheritedProfile (Get-Process -Id $PID).Path $workerArguments $stage $user $password
+    } finally {
+        # Keep independent stage evidence even when the outer native wait throws.
+        if (Test-Path -LiteralPath $testResult -PathType Leaf) {
+            Get-Content -LiteralPath $testResult -ErrorAction SilentlyContinue |
+                ForEach-Object { '[Windows QA] ' + $_ }
+        } else { '[Windows QA] Worker did not create a result file.' }
+        if ($null -eq $workerExit -or $workerExit -ne 0) {
+            $bridge = Join-Path $result 'forward-bridge'
+            foreach ($name in 'trace.jsonl','broker-phases.jsonl','shell-denied.json','shell-accepted.json','setup-exit.json') {
+                $log = Join-Path $bridge $name
+                if (Test-Path -LiteralPath $log -PathType Leaf) {
+                    Get-Content -LiteralPath $log -Tail 30 -ErrorAction SilentlyContinue |
+                        ForEach-Object { '[Windows QA ' + $name + '] ' + $_ }
+                }
+            }
+        }
+    }
+    Require (Test-Path -LiteralPath $testResult -PathType Leaf) 'The standard-user worker did not write a result.'
     Require ($workerExit -eq 0) 'Standard-user native upgrade validation failed.'
 }
 finally {
