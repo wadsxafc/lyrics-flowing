@@ -1,12 +1,15 @@
 import importlib.util
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
+SETUP = Path(__file__).resolve().parents[1] / "tools/setup"
 spec = importlib.util.spec_from_file_location(
-    "publish_verified_release", Path(__file__).resolve().parents[1] / "tools/setup/publish_verified_release.py"
+    "publish_verified_release", SETUP / "publish_verified_release.py"
 )
 R = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(R)
@@ -14,6 +17,33 @@ COMMIT = "1234567890abcdef1234567890abcdef12345678"
 
 
 class GateTests(unittest.TestCase):
+    def test_manual_stable_switch_cannot_target_a_newer_preview_install_or_its_profile(self):
+        # The Preview's Windows version may be numerically higher than the
+        # stable release. The real generated NSIS templates must never apply
+        # their version/ownership check to the other channel's program root.
+        with patch.object(sys, "path", [str(SETUP), *sys.path]):
+            preview = __import__("build_manual_preview")
+        with tempfile.TemporaryDirectory() as tmp:
+            here = Path(tmp)
+            preview.render_templates(here)
+            for folder, program, registry, profile, family, version in (
+                (SETUP, "FloatingLyrics", "FiciFloatingLyrics",
+                 "FloatingLyrics-Branch-20261219", "windows-x64", "1.0.15"),
+                (here, "FloatingLyrics-Preview", "FiciFloatingLyricsPreview",
+                 "FloatingLyrics-Preview", "windows-preview-x64", "1.0.18"),
+            ):
+                installer = (folder / "installer.nsi").read_text(encoding="utf-8-sig")
+                launcher = (folder / "launcher.nsi").read_text(encoding="utf-8-sig")
+                upgrade = (folder / "upgrade.nsh").read_text(encoding="utf-8-sig")
+                self.assertIn(f'!define APPROOT "$LOCALAPPDATA\\Programs\\{program}"', installer)
+                self.assertIn(f'\\Uninstall\\{registry}"', installer)
+                self.assertIn(f'"$LOCALAPPDATA\\{profile}"', launcher)
+                self.assertIn(f'!define FAMILY "wadsxafc/lyrics-flowing/{family}"', upgrade)
+                self.assertIn(f'VIProductVersion "{version}.0"', installer)
+                self.assertIn(f'VIProductVersion "{version}.0"', launcher)
+                self.assertIn("RequestExecutionLevel user", installer)
+                self.assertIn("RequestExecutionLevel user", launcher)
+
     def test_production_tag_only(self):
         env = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted", "GITHUB_REPOSITORY": R.REPO,
                "GITHUB_REPOSITORY_ID": str(R.REPO_ID), "GITHUB_EVENT_NAME": "push", "GITHUB_REF": R.REF}

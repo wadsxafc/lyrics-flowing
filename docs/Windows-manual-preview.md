@@ -1,5 +1,7 @@
 # 浮词 1.0.15 Preview 4 · Windows x64
 
+想换成[正式版](https://github.com/wadsxafc/lyrics-flowing/releases/latest)时，退出预览版，另行运行正式 Setup，随后从开始菜单打开「浮词（安装版）」。预览既不用卸载，也不会通过内置更新切换通道。两个版本各自保存设置和本地 LRC；已有的正式版资料不会被预览覆盖。
+
 - 已装 Preview 3：开始菜单打开「浮词（预览版）」，在「版本与更新」里检查并按提示安装，自动校验和下载，无需卸载。也可以退出浮词后双击下载的 Setup。
 - 已装 Preview 2：用内置更新时先升到 Preview 3，再更新到 Preview 4；也可以退出浮词，直接用本版 Setup 覆盖。
 - 已装 Preview 1：旧版没有更新入口。退出浮词后双击本版 Setup，一次覆盖即可；设置仍在原预览配置目录。
