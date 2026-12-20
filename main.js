@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, screen, nativeTheme, dialog } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, screen, nativeTheme, dialog } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -52,7 +52,6 @@ if (!screenshotMode) {
 }
 
 let mainWindow = null;
-let tray = null;
 let service = null;
 let activeLyrics = null;
 let localLyrics = null;
@@ -62,7 +61,6 @@ let isQuitting = false;
 let releaseUpdater = null;
 let rendererReady = false;
 let lastSentCoverVersion = null;
-let lastTooltip = '';
 let lastStateForBootstrap = null;
 
 // Artwork from the current song, plus the last artwork that was ever shown.
@@ -75,7 +73,6 @@ let windowState = {
   bounds: null,
   maximized: false,
   alwaysOnTop: false,
-  closeHintShown: false,
   autoUpdate: true, lastUpdateCheck: 0,
   backdrop: 'soft',
   lyricLayout: 'center',
@@ -291,7 +288,6 @@ function loadWindowState() {
       }
       windowState.maximized = !!parsed.maximized;
       windowState.alwaysOnTop = !!parsed.alwaysOnTop;
-      windowState.closeHintShown = !!parsed.closeHintShown;
       windowState.autoUpdate = parsed.autoUpdate !== false;
       windowState.lastUpdateCheck = Number.isSafeInteger(parsed.lastUpdateCheck) ? parsed.lastUpdateCheck : 0;
       windowState.backdrop = BACKDROP_PRESETS.has(parsed.backdrop) ? parsed.backdrop : 'soft';
@@ -595,15 +591,11 @@ function createService() {
       catch { log('lyric alignment metadata left unchanged'); }
     }
     lastStateForBootstrap = state;
-    if (changed) refreshTrayMenu();
     rememberServiceCover();
     if (rendererReady) sendPlayerState(state);
-    updateTrayTooltip(state);
   });
   service.on('lyrics', (lyrics) => {
-    const sourceChanged = activeLyrics?.source !== lyrics.source;
     activeLyrics = lyrics;
-    if (sourceChanged) refreshTrayMenu();
     if (rendererReady) sendToRenderer('lyrics:state', lyrics);
   });
   service.start();
@@ -664,27 +656,13 @@ function sendPlaybackSnapshot() {
   if (service && rendererReady) sendToRenderer('app:playback-snapshot', playbackSnapshot());
 }
 
-function updateTrayTooltip(state) {
-  if (!tray) return;
-  let tip = '浮词';
-  if (state && state.title) {
-    tip = `浮词 · ${state.title}${state.artist ? ' — ' + state.artist : ''}`;
-  } else if (state && state.status === 'idle') {
-    tip = '浮词 · 等待播放';
-  }
-  tip = tip.slice(0, 120);
-  if (tip !== lastTooltip) {
-    lastTooltip = tip;
-    try { tray.setToolTip(tip); } catch { /* ignore */ }
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Window state
 // ---------------------------------------------------------------------------
 function windowStatePayload() {
   return {
     maximized: !!(mainWindow && !mainWindow.isDestroyed() && mainWindow.isMaximized()),
+    updateReady: !!releaseUpdater?.readyVersion?.(),
     fullscreen: !!(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFullScreen()),
   };
 }
@@ -802,43 +780,25 @@ function createWindow() {
   mainWindow.on('enter-full-screen', sendWindowState);
   mainWindow.on('leave-full-screen', sendWindowState);
   mainWindow.on('show', () => {
-    refreshTrayMenu();
     sendWindowState();
     sendPlaybackSnapshot();
   });
-  mainWindow.on('hide', refreshTrayMenu);
   mainWindow.on('focus', () => {
     // Desktop visibility events are not guaranteed while background
     // throttling is disabled. On return, send position and lyrics together.
     sendPlaybackSnapshot();
   });
 
-  mainWindow.on('close', (event) => {
-    if (screenshotMode) {
-      saveWindowState();
-      return;
-    }
-    if (!isQuitting && tray) {
-      event.preventDefault();
-      saveWindowState();
-      mainWindow.hide();
-      maybeShowCloseHint();
-      refreshTrayMenu();
-      return;
-    }
-    saveWindowState();
-  });
+  // Closing the last window exits normally. Minimizing remains a native
+  // taskbar action: it neither stops the player nor hides the taskbar entry.
+  mainWindow.on('close', saveWindowState);
 
   mainWindow.on('closed', () => {
     mainWindow = null;
     rendererReady = false;
   });
 
-  mainWindow.on('minimize', () => {
-    refreshTrayMenu();
-  });
   mainWindow.on('restore', () => {
-    refreshTrayMenu();
     sendWindowState();
     sendPlaybackSnapshot();
   });
@@ -876,13 +836,6 @@ function showWindow() {
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
-  refreshTrayMenu();
-}
-
-function hideWindow() {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  mainWindow.hide();
-  refreshTrayMenu();
 }
 
 function setAlwaysOnTop(flag) {
@@ -891,7 +844,6 @@ function setAlwaysOnTop(flag) {
     mainWindow.setAlwaysOnTop(windowState.alwaysOnTop);
   }
   saveWindowState();
-  refreshTrayMenu();
 }
 
 function settingsPayload() {
@@ -907,7 +859,6 @@ function setBackdrop(preset) {
   windowState.backdrop = preset;
   saveWindowState();
   sendToRenderer('settings:state', settingsPayload());
-  refreshTrayMenu();
 }
 
 function setLyricLayout(layout) {
@@ -916,7 +867,6 @@ function setLyricLayout(layout) {
   windowState.lyricLayout = layout;
   saveWindowState();
   sendToRenderer('settings:state', settingsPayload());
-  refreshTrayMenu();
 }
 
 function toggleLyricLayout() {
@@ -930,7 +880,7 @@ function quitApp() {
 }
 
 // ---------------------------------------------------------------------------
-// Tray
+// Window menu: built fresh when opened, so it never needs a resident tray.
 // ---------------------------------------------------------------------------
 function songAlignmentKey(track) {
   return track?.localLyricsKey || track?.songKey || '';
@@ -950,7 +900,6 @@ function adjustSongAlignment(openedFor, delta) {
   try {
     songAlignment.set(key, delta === null ? 0 : songAlignment.get(key) + delta);
     sendPlaybackSnapshot();
-    refreshTrayMenu();
   } catch {
     dialog.showMessageBox({
       type:'info',title:'对齐时间',message:'没有保存这首歌的对齐设置。请稍后重试。',buttons:['知道了'],
@@ -958,14 +907,11 @@ function adjustSongAlignment(openedFor, delta) {
   }
 }
 
-function buildTrayMenu() {
+function buildWindowMenu() {
   const track = service?.getPlayerState();
   const songKey = track?.songKey || '';
   const advance = songAlignment?.get(songAlignmentKey(track)) || 0;
-  const visible = !!mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized();
-  const visibilityAction = visible ? {label:'隐藏到托盘', click:hideWindow} : {label:'显示浮词', click:showWindow};
   return Menu.buildFromTemplate([
-    ...(tray ? [visibilityAction, {type:'separator'}] : []),
     { label:'窗口置顶', type:'checkbox', checked:!!windowState.alwaysOnTop,
       click:(item) => setAlwaysOnTop(item.checked) },
     {
@@ -983,9 +929,9 @@ function buildTrayMenu() {
     ...(songKey ? [{ type:'separator' }, {
       label: '本曲歌词',
       submenu: [
-        { label: '使用本地 LRC…', click: () => lyricActions.choose(songKey).finally(refreshTrayMenu) },
+        { label: '使用本地 LRC…', click: () => lyricActions.choose(songKey) },
         ...(localLyrics?.has(track.localLyricsKey || songKey)
-          ? [{ label:'恢复自动匹配', click:() => lyricActions.restore(songKey).finally(refreshTrayMenu) }] : []),
+          ? [{ label:'恢复自动匹配', click:() => lyricActions.restore(songKey) }] : []),
         {
           label:alignmentLabel(advance),
           submenu:[
@@ -1002,41 +948,6 @@ function buildTrayMenu() {
   ]);
 }
 
-function refreshTrayMenu() {
-  if (!tray) return;
-  try {
-    tray.setContextMenu(buildTrayMenu());
-  } catch { /* ignore */ }
-}
-
-function createTray() {
-  if (screenshotMode) return;
-  try {
-    const icon = nativeImage.createFromPath(assetPath('tray.png'));
-    tray = new Tray(icon);
-    tray.setToolTip('浮词');
-    tray.on('click', () => showWindow());
-    refreshTrayMenu();
-  } catch (err) {
-    log('tray creation failed', err.message);
-    tray = null;
-  }
-}
-
-function maybeShowCloseHint() {
-  if (!tray || windowState.closeHintShown) return;
-  windowState.closeHintShown = true;
-  saveWindowState();
-  try {
-    tray.displayBalloon({
-      title: '浮词仍在运行',
-      content: '右键点击任务栏托盘里的“词”图标，可以选择退出。',
-      iconType: 'info',
-      noSound: true,
-    });
-  } catch { /* balloontips are best-effort */ }
-}
-
 // ---------------------------------------------------------------------------
 // IPC
 // ---------------------------------------------------------------------------
@@ -1051,10 +962,10 @@ ipcMain.handle('app:get-state', (event) => {
   };
 });
 
-ipcMain.on('window:show-menu', (event) => {
+ipcMain.on('window:show-menu', (event,origin) => {
   if (!mainWindow || event.sender !== mainWindow.webContents) return;
   try {
-    buildTrayMenu().popup({ window: mainWindow });
+    buildWindowMenu().popup({window:mainWindow,...(origin==='button'?{x:8,y:36}:{})});
   } catch { /* ignore */ }
 });
 
@@ -1089,14 +1000,10 @@ app.on('before-quit', () => {
     try { service.stop(); } catch { /* ignore */ }
     service = null;
   }
-  if (tray) {
-    try { tray.destroy(); } catch { /* ignore */ }
-    tray = null;
-  }
 });
 
 app.on('window-all-closed', () => {
-  if (!tray) app.quit();
+  app.quit();
 });
 
 app.on('activate', () => {
@@ -1118,14 +1025,13 @@ app.whenReady().then(() => {
   createWindow();
   try {
     releaseUpdater=require('./backend/update-menu').attachUpdater({
-      electron:require('electron'),refresh:refreshTrayMenu,quit:quitApp,
+      electron:require('electron'),refresh:sendWindowState,quit:quitApp,
       disabledForRun:screenshotMode || demoMode,
       prefs:{enabled:windowState.autoUpdate,lastChecked:windowState.lastUpdateCheck},
       save:(enabled,lastChecked)=>{windowState.autoUpdate=enabled; windowState.lastUpdateCheck=lastChecked; saveWindowState();},
-      notify:version=>{try {tray?.displayBalloon({title:'浮词 '+version+' 已就绪',content:'托盘右键 → 更新已就绪。安装前浮词会继续播放。',noSound:true});} catch {}},
+      notify:sendWindowState,
     });
   } catch(err) { log('update service unavailable',err.message); }
-  createTray();
 
   if (mainWindow && mainWindow.webContents) {
     mainWindow.webContents.once('did-finish-load', () => log('renderer ready'));

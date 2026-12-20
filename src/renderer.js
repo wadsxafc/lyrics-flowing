@@ -1703,6 +1703,13 @@
     const fullscreen = !!(state && state.fullscreen);
     document.body.classList.toggle('is-maximized', maximized);
     document.body.classList.toggle('is-fullscreen', fullscreen);
+    const menu=$('windowMenu');
+    if(menu) {
+      const ready=!!state?.updateReady;
+      menu.toggleAttribute('data-update-ready',ready);
+      menu.setAttribute('aria-label',ready ? '菜单：更新已就绪' : '菜单：设置与更新');
+      menu.title=ready ? '更新已就绪 (Alt+M)' : '设置与更新 (Alt+M)';
+    }
   }
 
   function wireIpc() {
@@ -1746,6 +1753,18 @@
     });
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden && ui.bootstrapped) requestCurrentState();
+    });
+    const menu=$('windowMenu');
+    function openMenu(){ window.lyricWindow?.showWindowMenu?.('button'); }
+    if(menu) {
+      menu.addEventListener('pointerdown',e=>e.stopPropagation());
+      menu.addEventListener('click',e=>{e.stopPropagation();openMenu();});
+      menu.addEventListener('dblclick',e=>e.stopPropagation());
+    }
+    document.addEventListener('keydown',e=>{
+      if(e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && e.code==='KeyM') {
+        e.preventDefault(); if(!e.repeat) openMenu();
+      }
     });
     appEl.addEventListener('pointerdown', onCoverPointerDown);
     appEl.addEventListener('lostpointercapture', finishCoverPress);

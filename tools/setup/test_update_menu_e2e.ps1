@@ -166,7 +166,7 @@ try {
  $hostProc=Start-Process -FilePath $engine -ArgumentList ('"'+$jsFile+'" "'+$config+'"') -WorkingDirectory $state -PassThru -WindowStyle Hidden -RedirectStandardOutput $hostOut -RedirectStandardError $hostErr
 } finally {[Environment]::SetEnvironmentVariable('ELECTRON_RUN_AS_NODE',$saved,'Process')}
 try {
- # The marked install path cannot be consumed before the actual tray menu action
+ # The marked install path cannot be consumed before the actual window update menu action
  # passes its verified package. The worker retaining its standard-user Windows
  # desktop context starts the broker itself, with no automated security approval.
  $request=Join-Path $state 'setup-target.txt'
@@ -188,7 +188,7 @@ Need ($reg.DisplayVersion -ceq $NextVersion -and $reg.InstallLocation -eq $root 
 if($manifest.PSObject.Properties['appCommit']){Need ($build.commit -ceq $manifest.appCommit) 'The installed source does not match the synthetic build.'}
 foreach($entry in $manifest.files.PSObject.Properties){$f=Join-Path $root ($entry.Name.Replace('/','\')); Need ((Sha $f) -ieq $entry.Value) ('Installed next payload mismatch: '+$entry.Name)}
 foreach($p in $oldHashes.Keys){Need ((Sha $p) -ceq $oldHashes[$p]) 'Confirmed update altered user settings, cropped covers, LRC or offsets.'}
-'PASS: auto-fetch, actual tray menu: Later then Install & Restart, official-asset checks, NTFS ZoneId=3, Windows Shell/open, prior host exit; new Setup installed with prior data intact.'
+'PASS: auto-fetch, actual window update menu: Later then Install & Restart, official-asset checks, NTFS ZoneId=3, Windows Shell/open, prior host exit; new Setup installed with prior data intact.'
 $programs=[Environment]::GetFolderPath([Environment+SpecialFolder]::Programs)
 $shortcut=Join-Path $programs '浮词（安装版）\浮词演示.lnk'
 Need (Test-Path -LiteralPath $shortcut -PathType Leaf) 'Installed demo Start-menu shortcut is missing.'

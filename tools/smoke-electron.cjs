@@ -1,6 +1,6 @@
 'use strict';
 // Native app window, renderer right-click, IPC and Electron MenuItems.
-// In headless Linux only the OS tray shell / blocking popups are doubled.
+// The popup itself is captured so real menu items can be clicked in headless CI.
 const { _electron } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -32,14 +32,14 @@ async function session(profile,state,callback, at=6500) {
     const errors=[]; page.on('pageerror',e=>errors.push(e.message));
     await page.waitForLoadState('domcontentloaded');
     await page.waitForFunction(()=>!!document.querySelector('#lyricsLayer .txt.base'));
-    async function readMenu(tray=false) {
-      return app.evaluate((_,tray)=>{
-        const menu=tray ? globalThis.__nativeTrayFixtureMenu : globalThis.__fixtureMenu;
+    async function readMenu() {
+      return app.evaluate(()=>{
+        const menu=globalThis.__fixtureMenu;
         const map=items=>(items||[]).filter(item=>item.type!=='separator').map(item=>({
           label:item.label, checked:!!item.checked, children:map(item.submenu?.items),
         }));
         return menu ? map(menu.items) : null;
-      },tray);
+      });
     }
     async function openMenu() {
       await app.evaluate(()=>{globalThis.__fixtureMenu=null;});
@@ -51,10 +51,10 @@ async function session(profile,state,callback, at=6500) {
       }
       assert.fail('native context menu missing');
     }
-    async function action(parts,filename=null,tray=false) {
-      await app.evaluate(async (_,{parts,filename,tray})=>{
+    async function action(parts,filename=null) {
+      await app.evaluate(async (_,{parts,filename})=>{
         globalThis.__fixtureFile=filename;
-        let menu=tray ? globalThis.__nativeTrayFixtureMenu : globalThis.__fixtureMenu;
+        let menu=globalThis.__fixtureMenu;
         let item;
         for (const part of parts) {
           item=menu?.items.find(i=>i.label===part || String(i.label).startsWith(part+' · '));
@@ -62,7 +62,7 @@ async function session(profile,state,callback, at=6500) {
         }
         if(!item?.enabled) throw Error('menu path absent or disabled: '+parts.join(' > '));
         await item.click();
-      },{parts,filename,tray});
+      },{parts,filename});
     }
     async function shows(line) {
       await page.waitForFunction(s=>Array.from(document.querySelectorAll('#lyricsLayer .txt.base'),n=>n.textContent).join('').replace(/\s+/g,'')===s,squash(line));
@@ -75,7 +75,7 @@ async function session(profile,state,callback, at=6500) {
 const song=m=>m.find(i=>i.label==='本曲歌词');
 const rowLabels=items=>(items||[]).map(x=>x.label);
 const songLabels=m=>rowLabels(song(m)?.children);
-const appearance=['隐藏到托盘','窗口置顶','封面清晰度','歌词布局','本曲歌词','退出浮词'];
+const appearance=['窗口置顶','封面清晰度','歌词布局','本曲歌词','版本与更新','退出浮词'];
 
 test('right-click: compact actions still import, persist and restore a local LRC', {timeout:110000},async t=>{
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'fici-menu-native-'));
@@ -129,28 +129,19 @@ test('right-click: per-song adjustment leaves audio position alone and survives 
   },at);
 });
 
-test('window and tray agree on menu actions; hide, reveal, layout, cover and pin are still usable', {
-  timeout:45000,
-  skip:!process.env.ELECTRON_HEADLESS?'tray menu capture uses the isolated headless tray test shell':false,
-},async t=>{
+test('visible window button, keyboard and right-click open the same live settings and release menu', {timeout:65000},async t=>{
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'fici-menu-native-'));
   t.after(()=>fs.rmSync(temp,{recursive:true,force:true}));
   await session(temp,'paused',async({page,openMenu,readMenu,action,app})=>{
-    const windowMenu=await openMenu();
-    const trayMenu=await readMenu(true);
-    assert.deepEqual(trayMenu,windowMenu);
-    assert.doesNotMatch(JSON.stringify(trayMenu),/诊断|剪贴板/);
-    await action(['隐藏到托盘'],null,true);
-    assert.equal(await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].isVisible()),false);
-    assert.deepEqual(rowLabels(await readMenu(true)),['显示浮词',...appearance.slice(1)]);
-    await action(['显示浮词'],null,true);
-    assert.equal(await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].isVisible()),true);
-    await action(['窗口置顶'],null,true);
-    assert.ok((await readMenu(true)).find(i=>i.label==='窗口置顶').checked);
-    await action(['封面清晰度','清晰'],null,true);
-    await page.waitForFunction(()=>document.body.dataset.backdrop==='sharp');
-    await action(['歌词布局','集中'],null,true);
-    await page.waitForFunction(()=>document.body.dataset.lyricLayout==='center');
-    assert.deepEqual(await openMenu(),await readMenu(true));
+    const right=await openMenu();
+    assert.ok(rowLabels(right).includes('版本与更新'));assert.doesNotMatch(JSON.stringify(right),/隐藏到托盘|显示浮词|诊断/);
+    await app.evaluate(()=>{globalThis.__fixtureMenu=null;}); await page.getByRole('button',{name:/菜单/}).click();
+    await expectMenu(); assert.deepEqual(await readMenu(),right);
+    await action(['窗口置顶']); await page.keyboard.press('Alt+m'); await expectMenu();
+    assert.ok((await readMenu()).find(x=>x.label==='窗口置顶').checked);
+    await action(['封面清晰度','清晰']); await page.waitForFunction(()=>document.body.dataset.backdrop==='sharp');
+    await openMenu();await action(['歌词布局','集中']);await page.waitForFunction(()=>document.body.dataset.lyricLayout==='center');
+    if(process.env.SCREENSHOT_DIR)await page.screenshot({path:path.join(process.env.SCREENSHOT_DIR,'window-menu.png')});
+    async function expectMenu(){for(let i=0;i<75;i++){if(await readMenu())return;await new Promise(r=>setTimeout(r,20));}assert.fail('window control did not open menu');}
   });
 });

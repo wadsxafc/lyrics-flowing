@@ -371,3 +371,16 @@ body[data-lyric-layout="edge"] .compact-lyric {
     transform: translate(-50%, 0);
   }
 }
+
+/* One unobtrusive, keyboard-accessible window menu. Use the left edge to
+   leave the entire native min / max / close hit area at the right alone. */
+.window-menu {
+  position:absolute; left:8px; top:3px; width:34px; height:30px; display:grid;
+  place-items:center; padding:0; margin:0; z-index:12; color:var(--ink);
+  background:rgba(25,25,25,.35); border:0; border-radius:6px; cursor:pointer;
+  -webkit-app-region:no-drag;
+}
+.window-menu:hover, .window-menu:focus-visible { background:rgba(22,22,22,.75); }
+.window-menu:focus-visible { outline:2px solid var(--ink); outline-offset:1px; }
+.window-menu[data-update-ready]::after { content:''; position:absolute; right:3px;
+  top:3px; width:6px; height:6px; border-radius:50%; background:var(--accent); }

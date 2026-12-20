@@ -67,11 +67,12 @@ function attachUpdater({electron,refresh,notify,quit,prefs,save,disabledForRun=f
   }
   return {
     dispose(){for(const t of timers)clearTimeout(t);updater.stop();},
+    readyVersion(){return updater.canInstall && updater.state.phase==='ready' ? updater.ready.release.version : null;},
     item(){
       const s=updater.state;const labels={idle:'尚未检查',checking:'正在检查…',current:'已是最新正式版',ahead:'本机版本更新，不会降级',downloading:'正在下载 '+s.percent+'%',ready:'已下载并校验',error:s.error,launching:'正在打开 Windows 安装器…',
         'shell-error':'Windows 未打开安装包 · 浮词仍在运行',
         'shell-pending':'Windows 暂未确认打开 · 请先查看系统提示',
-        'shell-late':'Windows 已回应 · 请处理系统提示；如需退出可从托盘操作',
+        'shell-late':'Windows 已回应 · 请处理系统提示；如需退出可关闭浮词窗口',
         'folder-shown':'已显示安装包 · 浮词仍在运行'};
       const updates=[];
       if(installed) {
