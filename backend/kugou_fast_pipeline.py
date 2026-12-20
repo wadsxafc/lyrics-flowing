@@ -49,6 +49,10 @@ class Frame:
     def hwnd(self):
         return self.geometry[0]
 
+    @property
+    def window_geometry(self):
+        return self.geometry[:-2]
+
 
 @dataclass
 class Job:
@@ -102,16 +106,25 @@ class Pipeline:
             self.mailbox.notify_all()
 
     def eligible(self, frame, *, verify=False, normal=False):
-        with self.mailbox:
+        def current():
             if (self.done or self.stop.is_set() or frame.surface != self.surface
                     or frame.context != self.context()):
                 return False
             if verify and (frame.number != self.latest_fast
                            or time.monotonic() - frame.copied_at > VERIFY_WINDOW):
                 return False
-            if normal and frame.number < self.latest_fast:
+            return not normal or frame.number >= self.latest_fast
+
+        with self.mailbox:
+            if not current():
                 return False
-        return self.api._window_ready(frame.hwnd)
+        probe = getattr(self.api, "get_window_geometry", None)
+        visible = (probe(frame.hwnd) == frame.window_geometry if probe is not None
+                   else self.api._window_ready(frame.hwnd))
+        # The OS read is outside the mailbox. Recheck generation *and* freshness
+        # so a new seek/resize cannot overtake us during the Win32 calls.
+        with self.mailbox:
+            return visible and current()
 
     def packet(self, frame, kind, payload):
         return dict(payload, stage=kind, uiRun=self.run_id, uiEpoch=frame.context[0],
@@ -244,13 +257,18 @@ class Pipeline:
             self.notice(ctx, "no-visible-kugou-window")
             return HIDDEN_PROBE
         hwnd = window["hwnd"]
-        try:
-            dpi = int(self.api.USER32.GetDpiForWindow(hwnd))
-        except Exception:
-            dpi = 0
-        dimensions = (hwnd, window["width"], window["height"], dpi)
+        dimensions = window.get("geometry")
+        if dimensions is None:
+            try:
+                dpi = int(self.api.USER32.GetDpiForWindow(hwnd))
+            except Exception:
+                dpi = 0
+            dimensions = (hwnd, window["width"], window["height"], dpi)
         signature = ctx, dimensions
+        previous = self.signature
         self.set_surface(signature)
+        if previous and previous[0] == ctx and previous[1] is not None and previous != signature:
+            self.notice(ctx, "kugou-window-geometry-changed")
         budget_now = time.monotonic()
         with self.mailbox:
             replace_normal = self.pending is not None and self.pending.token is None
@@ -259,7 +277,7 @@ class Pipeline:
             # Wait for its completion notification or the next slow opportunity.
             return min(.20, max(FAST_TARGET, self.next_normal - budget_now))
 
-        info = {}
+        info = {"expectedGeometry": dimensions} if "geometry" in window else {}
         try:
             raw = self.api.capture_bottom_bmp(hwnd, info)
         except Exception as exc:
@@ -268,9 +286,19 @@ class Pipeline:
                 self.set_surface((ctx, None))
                 self.notice(ctx, message)
                 return HIDDEN_PROBE
+            if message in ("kugou-window-geometry-changed", "kugou-window-band-not-visible"):
+                self.set_surface((ctx, None))
+                self.notice(ctx, message)
+                return FAST_TARGET if message == "kugou-window-geometry-changed" else .20
             self.notice(ctx, message)
             return .20
         if ctx != self.context() or self.stop.is_set():
+            return FAST_TARGET
+        if info.get("captureGeometry", dimensions) != dimensions:
+            # Even an adapter returning a different but valid image must not
+            # stamp it as the earlier search result. Reacquire the new surface.
+            self.set_surface((ctx, None))
+            self.notice(ctx, "kugou-window-geometry-changed")
             return FAST_TARGET
         method = info["captureMethod"]
         if self.method is not None and method != self.method:

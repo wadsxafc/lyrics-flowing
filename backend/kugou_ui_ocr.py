@@ -27,6 +27,8 @@ import struct
 import sys
 import threading
 import time
+from collections import namedtuple
+from contextlib import contextmanager
 from ctypes import wintypes
 from types import SimpleNamespace
 
@@ -41,6 +43,35 @@ from kugou_clock_fast import ClockRoi, find_clock_box, position_and_total
 
 USER32 = ctypes.WinDLL("user32", use_last_error=True)
 GDI32 = ctypes.WinDLL("gdi32", use_last_error=True)
+try:
+    DWM = ctypes.WinDLL("dwmapi", use_last_error=True)
+    DWM.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+    DWM.DwmGetWindowAttribute.restype = wintypes.LONG
+except Exception:
+    DWM = None
+try:
+    _SET_THREAD_DPI = USER32.SetThreadDpiAwarenessContext
+    _SET_THREAD_DPI.argtypes = [ctypes.c_void_p]
+    _SET_THREAD_DPI.restype = ctypes.c_void_p
+except AttributeError:
+    _SET_THREAD_DPI = None
+
+
+@contextmanager
+def _physical_coordinates():
+    """Match GetWindowRect to the window bitmap's physical pixels.
+
+    Leave unrelated threads and the app's process DPI context unchanged.
+    Older Windows keeps the previous system DPI-aware fallback below.
+    """
+    previous = None
+    if _SET_THREAD_DPI:
+        previous = _SET_THREAD_DPI(ctypes.c_void_p(-4)) or _SET_THREAD_DPI(ctypes.c_void_p(-3))
+    try:
+        yield
+    finally:
+        if previous:
+            _SET_THREAD_DPI(previous)
 
 try:
     USER32.SetProcessDPIAware.restype = wintypes.BOOL
@@ -62,6 +93,29 @@ class _RECT(ctypes.Structure):
         ("right", ctypes.c_long),
         ("bottom", ctypes.c_long),
     ]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", _RECT),
+                ("rcWork", _RECT), ("dwFlags", wintypes.DWORD)]
+
+
+class _WindowSurface(namedtuple("_WindowSurfaceBase", "hwnd pid monitor dpi rect")):
+    __slots__ = ()
+
+    @property
+    def width(self):
+        return self.rect[2] - self.rect[0]
+
+    @property
+    def height(self):
+        return self.rect[3] - self.rect[1]
+
+    @property
+    def geometry(self):
+        # Absolute x/y are intentionally NOT part of a window-relative ROI.
+        # The display (including when both have the same scale) and owner are.
+        return self.hwnd, self.width, self.height, self.dpi, self.monitor, self.pid
 
 
 class _BITMAPINFOHEADER(ctypes.Structure):
@@ -100,6 +154,14 @@ USER32.IsIconic.argtypes = [wintypes.HWND]
 USER32.IsIconic.restype = wintypes.BOOL
 USER32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(_RECT)]
 USER32.GetWindowRect.restype = wintypes.BOOL
+USER32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+USER32.GetWindowThreadProcessId.restype = wintypes.DWORD
+USER32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+USER32.MonitorFromWindow.restype = wintypes.HANDLE
+USER32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_MONITORINFO)]
+USER32.GetMonitorInfoW.restype = wintypes.BOOL
+USER32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+USER32.GetWindow.restype = wintypes.HWND
 USER32.GetWindowDC.argtypes = [wintypes.HWND]
 USER32.GetWindowDC.restype = wintypes.HDC
 USER32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
@@ -152,53 +214,70 @@ def _class_name(hwnd):
     return buf.value
 
 
+def _rect_tuple(rect):
+    return rect.left, rect.top, rect.right, rect.bottom
+
+
+def _window_surface(hwnd):
+    if not _window_ready(hwnd):
+        return None
+    rect, pid = _RECT(), wintypes.DWORD()
+    if not USER32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return None
+    if not USER32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)) or not pid.value:
+        return None
+    monitor = USER32.MonitorFromWindow(hwnd, 0)  # no fully off-screen windows
+    if not monitor:
+        return None
+    try:
+        dpi = int(USER32.GetDpiForWindow(hwnd))
+    except Exception:
+        dpi = 0
+    surface = _WindowSurface(int(hwnd), int(pid.value), int(monitor), dpi, _rect_tuple(rect))
+    return surface if 0 < surface.width <= 8000 and 0 < surface.height <= 5000 else None
+
+
+def get_window_geometry(hwnd):
+    """Probe just the selected hwnd; no pixel capture or second window choice."""
+    with _physical_coordinates():
+        surface = _window_surface(hwnd)
+        return surface.geometry if surface and _class_name(hwnd) == "kugou_ui" else None
+
+
 def find_kugou_window():
-    """Return the biggest visible, non-minimized KuGou main window.
-
-    The desktop-lyrics window and phone-transfer/message popups use the same
-    window class.  The main window is the large one whose title contains
-    ``酷狗音乐``; filter those auxiliary windows out explicitly as well.
-    """
-
+    """Select a visible main KuGou window; don't OCR an ambiguous tool window."""
     candidates = []
 
     def cb(hwnd, _lparam):
         try:
-            if not USER32.IsWindowVisible(hwnd) or USER32.IsIconic(hwnd):
-                return True
-            if _class_name(hwnd) != "kugou_ui":
+            if not _window_ready(hwnd) or _class_name(hwnd) != "kugou_ui":
                 return True
             title = _window_text(hwnd)
-            if not title or "桌面歌词" in title or "传歌到设备" in title or "手机传歌" in title:
+            if not title or any(text in title for text in ("桌面歌词", "传歌到设备", "手机传歌")):
                 return True
             if title in ("信息", "歌单信息", "消息中心"):
                 return True
-            rect = _RECT()
-            if not USER32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            main_title = "酷狗音乐" in title
+            if not main_title and USER32.GetWindow(hwnd, 4):  # GW_OWNER
                 return True
-            width = rect.right - rect.left
-            height = rect.bottom - rect.top
-            if width < 600 or height < 400:
-                return True
-            score = (width * height) + (10_000_000_000 if "酷狗音乐" in title else 0)
-            candidates.append(
-                {
-                    "hwnd": int(hwnd),
-                    "title": title,
-                    "rect": (rect.left, rect.top, rect.right, rect.bottom),
-                    "width": width,
-                    "height": height,
-                    "score": score,
-                }
-            )
+            surface = _window_surface(hwnd)
+            if surface and surface.width >= 600 and surface.height >= 400:
+                candidates.append(dict(
+                    hwnd=surface.hwnd, title=title, rect=surface.rect,
+                    width=surface.width, height=surface.height,
+                    geometry=surface.geometry, main_title=main_title,
+                    score=surface.width * surface.height,
+                ))
         except Exception:
             pass
         return True
 
-    USER32.EnumWindows(_ENUM_PROC(cb), 0)
-    if not candidates:
-        return None
-    return max(candidates, key=lambda item: item["score"])
+    with _physical_coordinates():
+        USER32.EnumWindows(_ENUM_PROC(cb), 0)
+    named = [item for item in candidates if item["main_title"]]
+    if named:
+        return max(named, key=lambda item: item["score"])
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def _timed_capture(call, *args, timing=None):
@@ -216,7 +295,50 @@ def _timed_capture(call, *args, timing=None):
 
 
 def _window_ready(hwnd):
-    return bool(USER32.IsWindowVisible(hwnd) and not USER32.IsIconic(hwnd))
+    if not USER32.IsWindowVisible(hwnd) or USER32.IsIconic(hwnd):
+        return False
+    if DWM:
+        cloaked = wintypes.DWORD()
+        if DWM.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0:
+            return not cloaked.value
+    return True
+
+
+def _player_band_top(height):
+    return max(0, min(height - 1, int(height * 0.84)))
+
+
+def _bitblt_band_is_visible(surface, top):
+    """A real window DC is the only fallback, and only its exposed player bar.
+
+    Other windows' geometry is checked, never their pixels or text. Refuse
+    occlusion and a band straddling monitor boundaries instead of sampling
+    unrelated screen pixels. Prefer PrintWindow (window only) everywhere else.
+    """
+    mon = _MONITORINFO()
+    mon.cbSize = ctypes.sizeof(mon)
+    if not USER32.GetMonitorInfoW(surface.monitor, ctypes.byref(mon)):
+        return False
+    l, t, r, b = surface.rect
+    t += top
+    ml, mt, mr, mb = _rect_tuple(mon.rcMonitor)
+    if not (ml <= l < r <= mr and mt <= t < b <= mb):
+        return False
+    above, seen = surface.hwnd, {surface.hwnd}
+    for _ in range(96):
+        above = USER32.GetWindow(above, 3)  # GW_HWNDPREV; only inspect bounds above us
+        if not above:
+            return True
+        if above in seen:
+            return False
+        seen.add(above)
+        if _window_ready(above):
+            rect = _RECT()
+            if not USER32.GetWindowRect(above, ctypes.byref(rect)):
+                return False
+            if rect.left < r and rect.right > l and rect.top < b and rect.bottom > t:
+                return False
+    return False
 
 
 def _copy_visible(hwnd, call, *args, timing=None):
@@ -238,15 +360,19 @@ def capture_bottom_bmp(hwnd, info=None):
     crop the last ~16% of the window (the player bar), and wrap the BGR rows in
     a standard bottom-up BMP.
     """
-    rect = _RECT()
-    if not USER32.GetWindowRect(hwnd, ctypes.byref(rect)):
-        raise OSError("GetWindowRect failed")
-    width = rect.right - rect.left
-    height = rect.bottom - rect.top
-    if width <= 0 or height <= 0 or width > 8000 or height > 5000:
-        raise OSError("invalid window size")
-    if not _window_ready(hwnd):
+    with _physical_coordinates():
+        return _capture_bottom_bmp(hwnd, info)
+
+
+def _capture_bottom_bmp(hwnd, info):
+    surface = _window_surface(hwnd)
+    if not surface or _class_name(hwnd) != "kugou_ui":
         raise RuntimeError("no-visible-kugou-window")
+    expected = info.get("expectedGeometry") if info is not None else None
+    if expected is not None and surface.geometry != expected:
+        raise RuntimeError("kugou-window-geometry-changed")
+    width, height = surface.width, surface.height
+    top = _player_band_top(height)
 
     window_dc = USER32.GetWindowDC(hwnd)
     if not window_dc:
@@ -263,6 +389,8 @@ def capture_bottom_bmp(hwnd, info=None):
         if not bitmap:
             raise OSError("CreateCompatibleBitmap failed")
         old = GDI32.SelectObject(mem_dc, bitmap)
+        if not old or old == ctypes.c_void_p(-1).value:
+            raise OSError("SelectObject failed")
         selected = True
         ok, capture_start, capture_end = _copy_visible(hwnd, USER32.PrintWindow, hwnd, mem_dc, 2, timing=info)
         if not ok:
@@ -274,18 +402,15 @@ def capture_bottom_bmp(hwnd, info=None):
             # example when this app is started from a low-integrity sandbox
             # while KuGou runs at medium integrity).  The already-rendered
             # window surface is still readable with a GDI BitBlt.
+            if _window_surface(hwnd) != surface or not _bitblt_band_is_visible(surface, top):
+                raise RuntimeError("kugou-window-band-not-visible")
             ok, capture_start, capture_end = _copy_visible(
-                hwnd, GDI32.BitBlt, mem_dc, 0, 0, width, height, window_dc, 0, 0, 0x00CC0020,
-                timing=info,
+                hwnd, GDI32.BitBlt, mem_dc, 0, top, width, height - top,
+                window_dc, 0, top, 0x00CC0020, timing=info,
             )
             if not ok:
                 raise OSError("PrintWindow and BitBlt failed")
             capture_method = "bitblt"
-        if info is not None:
-            info["captureMethod"] = capture_method
-            info["captureStartAt"] = capture_start
-            info["captureEndAt"] = capture_end
-
         # GetDIBits documents that its bitmap must not be selected into the DC.
         GDI32.SelectObject(mem_dc, old)
         selected = False
@@ -299,16 +424,21 @@ def capture_bottom_bmp(hwnd, info=None):
         bmi.bmiHeader.biBitCount = 24
         bmi.bmiHeader.biCompression = 0
         lines = GDI32.GetDIBits(mem_dc, bitmap, 0, height, buffer, ctypes.byref(bmi), 0)
-        if not lines:
-            raise OSError("GetDIBits failed")
+        if lines != height:
+            raise OSError("GetDIBits returned an incomplete surface")
+        after = _window_surface(hwnd)
+        if not after or after.geometry != surface.geometry or _class_name(hwnd) != "kugou_ui":
+            raise RuntimeError("kugou-window-geometry-changed")
+        if capture_method == "bitblt" and (after != surface or not _bitblt_band_is_visible(surface, top)):
+            raise RuntimeError("kugou-window-band-not-visible")
+        if info is not None:
+            info["captureMethod"] = capture_method
+            info["captureStartAt"] = capture_start
+            info["captureEndAt"] = capture_end
+            info["captureGeometry"] = surface.geometry
 
-        top = max(0, min(height - 1, int(height * 0.84)))
         crop_height = height - top
-        raw = bytes(buffer)
-        rows = []
-        for y in range(top, height):
-            start = y * row_stride
-            rows.append(raw[start:start + row_stride])
+        rows = [buffer[y*row_stride:(y+1)*row_stride] for y in range(top, height)]
         rows.reverse()  # BMP stores rows bottom-up.
         pixels = b"".join(rows)
 
@@ -600,18 +730,21 @@ async def read_kugou_ui_sample(on_fast=None, media_track=None):
             "observedAt": started_at,
             "source": "kugou-window-ocr",
         }
-    capture_info = {}
+    capture_info = {"expectedGeometry": window["geometry"]} if "geometry" in window else {}
     try:
         bmp = capture_bottom_bmp(window["hwnd"], capture_info)
         center = (capture_info["captureStartAt"] + capture_info["captureEndAt"]) // 2
-        try:
-            dpi = int(USER32.GetDpiForWindow(window["hwnd"]))
-        except Exception:
-            dpi = 0
-        geometry = (
-            window["hwnd"], window.get("width"), window.get("height"), dpi,
-            capture_info.get("captureMethod"), media_track,
-        )
+        captured = capture_info.get("captureGeometry")
+        if captured is None:
+            # Test and archived single-shot adapters may not expose a surface key.
+            try:
+                dpi = int(USER32.GetDpiForWindow(window["hwnd"]))
+            except Exception:
+                dpi = 0
+            captured = window["hwnd"], window.get("width"), window.get("height"), dpi
+        geometry = captured + (capture_info.get("captureMethod"), media_track)
+        def belongs_to_current_window():
+            return "captureGeometry" not in capture_info or get_window_geometry(window["hwnd"]) == captured
 
         def packet(parsed, recognizer):
             return {
@@ -628,11 +761,11 @@ async def read_kugou_ui_sample(on_fast=None, media_track=None):
 
         def send_fast(token):
             parsed = parse_clock_text(token)
-            return bool(parsed and on_fast and on_fast(packet(parsed, "digits-roi")))
+            return bool(parsed and on_fast and belongs_to_current_window() and on_fast(packet(parsed, "digits-roi")))
 
         result = await _read_ocr_bmp(bmp, geometry, center, send_fast if on_fast else None)
         parsed = parse_clock_text(result.text)
-        if parsed:
+        if parsed and belongs_to_current_window():
             reply = packet(parsed, getattr(result, "recognizer", "windows-full"))
             reply["verifiedClock"] = getattr(result, "verifiedClock", False)
             return reply
