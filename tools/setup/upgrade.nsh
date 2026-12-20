@@ -189,7 +189,7 @@ Function WaitForOld
     Sleep 200
     Goto again
     ask:
-    MessageBox MB_RETRYCANCEL|MB_DEFBUTTON2|MB_ICONEXCLAMATION "浮词还在运行。请从托盘退出，再点“重试”。安装器不会强行结束程序。" /SD IDCANCEL IDRETRY retry
+    MessageBox MB_RETRYCANCEL|MB_DEFBUTTON2|MB_ICONEXCLAMATION "浮词还在运行。请在浮词窗口内右键选择“退出浮词”，再点“重试”。安装器不会强行结束程序。" /SD IDCANCEL IDRETRY retry
     Goto busy
     retry:
     StrCpy $WaitCount 0

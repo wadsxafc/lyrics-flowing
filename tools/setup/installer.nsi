@@ -85,7 +85,7 @@ Function un.onInit
   System::Call 'kernel32::CloseHandle(p r3)'
   Goto leave
   busy:
-    MessageBox MB_OK|MB_ICONEXCLAMATION "先从浮词托盘菜单退出浮词，再卸载。没有修改应用或数据。" /SD IDOK
+    MessageBox MB_OK|MB_ICONEXCLAMATION "先在浮词窗口内右键选择“退出浮词”，再卸载。没有修改应用或数据。" /SD IDOK
     SetErrorLevel 32
     Abort
   unsafe:
