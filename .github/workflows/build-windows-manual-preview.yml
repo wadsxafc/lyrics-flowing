@@ -36,8 +36,9 @@ jobs:
           python -B tools/setup/build_manual_preview.py $zip $out --makensis $nsis --expected-commit $commit --expected-sha256 $zipSha
           if ($LASTEXITCODE -ne 0) { throw 'The manual preview Setup did not build.' }
           $info = Get-Content -LiteralPath (Join-Path $out 'preview-build.json') -Raw | ConvertFrom-Json
-          $setup = Join-Path $out 'FloatingLyrics-1.0.15-Preview1-win64-Setup.exe'
-          if ($info.channel -cne 'manual-preview' -or $info.appCommit -cne $commit -or $info.updaterEligible -ne $false -or
+          $setup = Join-Path $out 'FloatingLyrics-1.0.15-Preview2-win64-Setup.exe'
+          if ($info.channel -cne 'manual-preview' -or $info.appCommit -cne $commit -or $info.updaterEligible -ne $true -or
+              $info.stableUpdaterEligible -ne $false -or $info.previewTag -cne 'v1.0.15-preview.2' -or $info.previewInstallVersion -cne '1.0.16' -or
               (Get-Item -LiteralPath $setup).Length -ne $info.installerBytes -or
               (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ine $info.setupSHA256) {
             throw 'Preview output does not match the source and build receipt.'
@@ -51,6 +52,6 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           path: |
-            ${{ runner.temp }}/floating-manual-preview/FloatingLyrics-1.0.15-Preview1-win64-Setup.exe
+            ${{ runner.temp }}/floating-manual-preview/FloatingLyrics-1.0.15-Preview2-win64-Setup.exe
             ${{ runner.temp }}/floating-manual-preview/preview-sha256.txt
             ${{ runner.temp }}/floating-manual-preview/preview-build.json

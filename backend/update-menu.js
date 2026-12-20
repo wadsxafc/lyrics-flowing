@@ -3,6 +3,7 @@ const path=require('node:path');
 const fs=require('node:fs');
 const {Readable}=require('node:stream');
 const {ORIGIN,RELEASES,Updater,managedInstall,INTERVAL}=require('./verified-update');
+const previewPolicy=require('./preview-update');
 
 // Use Chromium's ordinary system proxy and certificate validation, without using the
 // browsing session/cookies. We create each request ourselves so the OS transport cannot
@@ -38,38 +39,47 @@ function readIdentity(engine) {
   try {
     const dir=path.resolve(path.dirname(engine),'..');const info=JSON.parse(fs.readFileSync(path.join(dir,'build-info.json'),'utf8'));
     const ini=fs.readFileSync(path.join(dir,'.fici-install.ini'),'utf8').replace(/\0/g,'');
-    return {commit:info.commit,expected:info.source===ORIGIN&&info.source_ref===info.commit&&info.arch==='win32-x64',marker:/^Commit=([a-f0-9]{40})\s*$/mi.exec(ini)?.[1]};
+    return {info,ini,commit:info.commit,expected:info.source===ORIGIN&&info.source_ref===info.commit&&info.arch==='win32-x64',marker:/^Commit=([a-f0-9]{40})\s*$/mi.exec(ini)?.[1]};
   } catch{return {};}
 }
 function attachUpdater({electron,refresh,notify,quit,prefs,save,disabledForRun=false}) {
   const {app,shell,clipboard,dialog,net,session}=electron;
-  const current=app.getVersion(),exe=app.getPath('exe'),local=process.env.LOCALAPPDATA;
+  const appVersion=app.getVersion(),exe=app.getPath('exe'),local=process.env.LOCALAPPDATA;
   const id=readIdentity(exe);
-  const installed=!disabledForRun&&managedInstall(process.platform,process.arch,app.isPackaged,exe,local,id.commit,id.expected,id.marker);
-  const updater=new Updater({current,installed,get:installed?chromeGet(net,session.fromPartition('floating-lyrics-official-updates',{cache:false})):undefined,
-    cache:local?path.join(local,'FloatingLyrics-UpdateCache'):null,open:p=>shell.openPath(p),reveal:p=>shell.showItemInFolder(p),copyFolder:p=>clipboard.writeText(p),quit,enabled:prefs.enabled,lastChecked:prefs.lastChecked,save});
+  const preview=!disabledForRun&&id.info?.channel===previewPolicy.CHANNEL&&previewPolicy.installed({
+    platform:process.platform,arch:process.arch,packaged:app.isPackaged,exe,local,
+    userData:app.getPath('userData'),appVersion,info:id.info,ini:id.ini});
+  const current=preview?preview.version:appVersion;
+  const installed=!!preview||(!disabledForRun&&managedInstall(process.platform,process.arch,app.isPackaged,exe,local,id.commit,id.expected,id.marker));
+  const label=version=>preview?'预览 '+previewPolicy.forVersion(version)?.revision:version;
+  const updater=new Updater({current,installed,previewChannel:!!preview,
+    get:installed?chromeGet(net,session.fromPartition(preview?'floating-lyrics-preview-updates':'floating-lyrics-official-updates',{cache:false})):undefined,
+    cache:local?path.join(local,preview?'FloatingLyrics-PreviewUpdateCache':'FloatingLyrics-UpdateCache'):null,
+    open:p=>shell.openPath(p),reveal:p=>shell.showItemInFolder(p),copyFolder:p=>clipboard.writeText(p),
+    quit,enabled:prefs.enabled,lastChecked:prefs.lastChecked,save});
   const timers=[];let notice='',asking=false;
   updater.on('state',s=>{refresh();if(s.phase==='ready'&&s.latest!==notice){notice=s.latest;notify(s.latest);}});
   if(installed){
     timers.push(setTimeout(()=>updater.startup(),20000));
-    timers.push(setTimeout(()=>require('./program-backups').pruneProgramBackups({programs:path.join(local,'Programs'),current}).catch(()=>{}),150000));timers.push(setInterval(()=>updater.tick(),INTERVAL));
+    if(!preview)timers.push(setTimeout(()=>require('./program-backups').pruneProgramBackups({programs:path.join(local,'Programs'),current}).catch(()=>{}),150000));
+    timers.push(setInterval(()=>updater.tick(),INTERVAL));
     for(const t of timers)t.unref?.();
   }
   async function restart() {
     if(asking||!updater.canInstall) return; asking=true;
     try {
       const {version,size}=updater.ready.release;
-      const r=await dialog.showMessageBox({type:'info',title:'浮词更新',message:'安装浮词 '+version+'？',
+      const r=await dialog.showMessageBox({type:'info',title:'浮词更新',message:'安装浮词 '+label(version)+'？',
         detail:'官方 GitHub 安装包已核对大小（'+(size/1024/1024).toFixed(1)+' MiB）和 SHA-256。SHA-256 不是 Windows 发行者签名。当前项目未配置签名证书，请以 Windows 的发布者和安全提示为准。安装器打开后浮词会退出，个人歌词和设置会保留。',
-        buttons:['安装并重启','稍后'],defaultId:1,cancelId:1,noLink:true});
+        buttons:[preview?'打开 Windows 安装器':'安装并重启','稍后'],defaultId:1,cancelId:1,noLink:true});
       if(r.response===0)await updater.install();
     } finally {asking=false;}
   }
   return {
     dispose(){for(const t of timers)clearTimeout(t);updater.stop();},
-    readyVersion(){return updater.canInstall && updater.state.phase==='ready' ? updater.ready.release.version : null;},
+    readyVersion(){return updater.canInstall && updater.state.phase==='ready' ? label(updater.ready.release.version) : null;},
     item(){
-      const s=updater.state;const labels={idle:'尚未检查',checking:'正在检查…',current:'已是最新正式版',ahead:'本机版本更新，不会降级',downloading:'正在下载 '+s.percent+'%',ready:'已下载并校验',error:s.error,launching:'正在打开 Windows 安装器…',
+      const s=updater.state;const labels={idle:'尚未检查',checking:'正在检查…',current:preview?'暂无下一版预览':'已是最新正式版',ahead:'本机版本更新，不会降级',downloading:'正在下载 '+s.percent+'%',ready:'已下载并校验',error:s.error,launching:'正在打开 Windows 安装器…',
         'shell-error':'Windows 未打开安装包 · 浮词仍在运行',
         'shell-pending':'Windows 暂未确认打开 · 请先查看系统提示',
         'shell-late':'Windows 已回应 · 请处理系统提示；如需退出可关闭浮词窗口',
@@ -77,7 +87,8 @@ function attachUpdater({electron,refresh,notify,quit,prefs,save,disabledForRun=f
       const updates=[];
       if(installed) {
         updates.push({label:(labels[s.phase]||'尚未检查')+(s.folderCopied?' · 已复制文件夹路径':''),enabled:false});
-        if(updater.canInstall)updates.push({label:(s.phase==='ready'?'安装 ':'重试安装 ')+s.latest+' 并重启…',click:()=>void restart()});
+        if(updater.canInstall)updates.push({label:preview?'打开 '+label(s.latest)+' 安装器…':(s.phase==='ready'?'安装 ':'重试安装 ')+s.latest+' 并重启…',click:()=>void restart()});
+        if(preview&&updater.job)updates.push({label:'取消本次下载',click:()=>updater.cancel()});
         if(updater.canReveal) {
           updates.push({label:'在文件夹中显示已校验安装包',click:()=>void updater.reveal()});
           updates.push({label:'复制安装包所在文件夹路径',click:()=>void updater.copyVerifiedFolder()});
@@ -85,9 +96,9 @@ function attachUpdater({electron,refresh,notify,quit,prefs,save,disabledForRun=f
         updates.push({label:'检查并下载更新',enabled:!updater.job&&!updater.installing&&!updater.handoff&&s.phase!=='ready',click:()=>void updater.check()});
         updates.push({label:'自动检查并下载',type:'checkbox',checked:updater.enabled,click:i=>updater.setEnabled(i.checked)});
       }else updates.push({label:'非正式安装目录 · 不会自动安装',enabled:false});
-      updates.push({label:'复制官方下载页',click:()=>clipboard.writeText(RELEASES)});
-      return {label:s.phase==='ready'?'更新已就绪 · '+s.latest:'版本与更新',submenu:[{label:'当前 '+current+(installed?' · 安装版':''),enabled:false},
-        ...(s.latest?[{label:(s.cached?'上次查到 ':'官方最新 ')+s.latest,enabled:false}]:[]),...updates]};
+      updates.push({label:preview?'复制预览下载页':'复制官方下载页',click:()=>clipboard.writeText(preview?(previewPolicy.forVersion(s.latest)?.page||preview.page):RELEASES)});
+      return {label:s.phase==='ready'?'更新已就绪 · '+label(s.latest):'版本与更新',submenu:[{label:'当前 '+label(current)+(installed?' · 安装版':''),enabled:false},
+        ...(s.latest&&(!preview||s.latest!==current)?[{label:(s.cached?'上次查到 ':preview?'可用 ':'官方最新 ')+label(s.latest),enabled:false}]:[]),...updates]};
     }
   };
 }

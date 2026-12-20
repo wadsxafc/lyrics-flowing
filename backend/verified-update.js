@@ -5,6 +5,7 @@ const { createHash, randomUUID } = require('node:crypto');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const {ownedDir,listOwned,discard}=require('./update-cache');
+const preview=require('./preview-update');
 
 const ORIGIN = 'https://github.com/wadsxafc/lyrics-flowing';
 const RELEASES = ORIGIN + '/releases/latest';
@@ -42,7 +43,7 @@ function redirects(raw) {
   return u.protocol === 'https:' && !u.port && !u.hash && !u.username && !u.password &&
     u.hostname === CDN && /^\/github-production-release-asset\/\d+\/[A-Za-z0-9-]+$/.test(u.pathname);
 }
-async function response(get, url, binary, signal) {
+async function response(get, url, binary, signal, allowMissing = false) {
   for (let i = 0; i < 3; i++) {
     const r = await get(url, {method:'GET',signal,redirect:'manual',credentials:'omit',cache:'no-store',
       headers:{...headers(binary ? 'application/octet-stream' : 'application/vnd.github+json'),...(!binary ? {'X-GitHub-Api-Version':'2022-11-28'} : {})}});
@@ -52,20 +53,25 @@ async function response(get, url, binary, signal) {
       return r;
     }
     await r.body?.cancel();
+    if (allowMissing && !binary && r.status===404 && (!r.url || r.url===url)) return null;
     if (binary && [301,302,303,307,308].includes(r.status) && redirects(next) && i < 2) {url = next; continue;}
     fail(r.status === 403 || r.status === 429 ? 'GitHub 暂时限制查询，请稍后再试。' : 'GitHub 无法提供已核验的更新（HTTP ' + r.status + '）。');
   }
   fail('下载跳转过多。');
 }
-async function metadata(get, current, signal) {
-  const r = await response(get, ENDPOINT, false, signal);
+async function metadata(get, current, signal, previewChannel=false) {
+  const expected=previewChannel?preview.nextArtifact(current):null;
+  if(previewChannel&&!expected)return {version:current,update:false,ahead:false};
+  const r=await response(get,expected?expected.api:ENDPOINT,false,signal,!!expected);
+  if(!r)return {version:current,update:false,ahead:false};
   if (!(r.headers.get('content-type') || '').toLowerCase().includes('json')) {await r.body.cancel(); fail('更新清单不是 JSON。');}
   const chunks=[]; let n=0;
   for await (const c of r.body) {
     n += c.length; if (n > 256*1024) fail('更新清单过大。');
     chunks.push(c);
   }
-  return getRelease(JSON.parse(Buffer.concat(chunks).toString('utf8')),current);
+  const raw=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  return expected?preview.decode(raw,expected):getRelease(raw,current);
 }
 async function plainDir(p, create = false) {
   if (create) {try {await fs.mkdir(p,{mode:0o700});} catch(e) {if(e.code !== 'EEXIST') throw e;}}
@@ -147,21 +153,22 @@ function managedInstall(platform, arch, packaged, exe, local, commit, expected, 
 }
 
 class Updater extends EventEmitter {
-  constructor({current, installed, get, cache, mark=internetMark, open, reveal, copyFolder, quit, handoffMs=18000, now=Date.now, enabled=true,lastChecked=0, save=()=>{}}) {
-    super();Object.assign(this,{current,installed,get,cache,mark,open,revealFile:reveal,copyFolder,quit,handoffMs,now,enabled,lastChecked,save});
+  constructor({current, installed, get, cache, mark=internetMark, open, reveal, copyFolder, quit, handoffMs=18000, now=Date.now, enabled=true,lastChecked=0, save=()=>{},previewChannel=false}) {
+    super();Object.assign(this,{current,installed,get,cache,mark,open,revealFile:reveal,copyFolder,quit,handoffMs,now,enabled,lastChecked,save,previewChannel});
     this.state={phase:'idle',latest:'',percent:0};this.job=null;this.ready=null;this.ctrl=null;this.installing=false;this.handoff=null;this.stopped=false;
   }
   stateTo(phase,fields={}){this.state={...this.state,phase,error:'',folderCopied:false,...fields};this.emit('state',this.state);}
   async prune(keep) {
-    for(const entry of await listOwned(this.cache,plainDir))
+    for(const entry of await listOwned(this.cache,plainDir,this.previewChannel))
       if(entry.dir!==keep) await discard(this.cache,entry,plainDir).catch(()=>{});
   }
   async startup(){
     if(!this.installed||!this.enabled||this.job||this.installing||this.handoff||this.stopped)return;
     if(!this.lastChecked||this.lastChecked>this.now()||this.now()-this.lastChecked>=INTERVAL)return this.tick();
     try {
-      const entries=(await listOwned(this.cache, plainDir)).sort((a,b)=>compare(b.release.version,a.release.version));
-      const recent=entries.find(x=>compare(x.release.version,this.current)>0);
+      const entries=(await listOwned(this.cache,plainDir,this.previewChannel)).sort((a,b)=>compare(b.release.version,a.release.version));
+      const next=this.previewChannel?preview.nextArtifact(this.current):null;
+      const recent=entries.find(x=>this.previewChannel?x.release.version===next?.version:compare(x.release.version,this.current)>0);
       if(recent){
         const file=path.join(recent.dir,recent.release.name);await verify(file,recent.release);
         if(this.job||this.installing||this.handoff||this.stopped||!this.enabled)return;
@@ -172,12 +179,13 @@ class Updater extends EventEmitter {
   tick(){if(this.installed && this.enabled && (!this.lastChecked || this.now()-this.lastChecked>=INTERVAL || this.lastChecked>this.now())) return this.check({auto:true});}
   setEnabled(enable){this.enabled=!!enable;if(!this.enabled&&this.autoRunning)this.ctrl?.abort();this.save(this.enabled,this.lastChecked);this.emit('state',this.state);}
   stop(){this.stopped=true;this.ctrl?.abort();}
+  cancel(){if(this.job)this.ctrl?.abort();}
   check({auto=false}={}) {
     if(!this.installed || this.installing || this.handoff || this.stopped || (auto && !this.enabled)) return Promise.resolve(false);
     if(this.job)return this.job;
     this.ctrl=new AbortController(); const cancel=this.ctrl.signal; this.autoRunning=auto;
     this.job=(async()=>{
-      const fetched=await metadata(this.get,this.current,AbortSignal.any([cancel,AbortSignal.timeout(15000)]));
+      const fetched=await metadata(this.get,this.current,AbortSignal.any([cancel,AbortSignal.timeout(15000)]),this.previewChannel);
       this.stateTo(fetched.update?'downloading':fetched.ahead?'ahead':'current',{latest:fetched.version,percent:0});
       if(!fetched.update){this.ready=null;await this.prune(null);return true;}
       const target=await stage(this.get,this.cache,fetched,AbortSignal.any([cancel,AbortSignal.timeout(360000)]),
@@ -193,7 +201,7 @@ class Updater extends EventEmitter {
     ['shell-error','shell-pending','shell-late','folder-shown','folder-copied'].includes(this.state.phase);}
   async revalidate({release,target}) {
     // A withdrawn/replaced asset is neither opened nor selected in Explorer.
-    const fresh=await metadata(this.get,this.current,AbortSignal.timeout(15000));
+    const fresh=await metadata(this.get,this.current,AbortSignal.timeout(15000),this.previewChannel);
     if(!fresh.update||fresh.hash!==release.hash||fresh.size!==release.size||fresh.url!==release.url) fail('官方发布已变更，请重新检查。');
     await plainDir(this.cache);await plainDir(path.dirname(target));await verify(target,release);
     await this.mark(target,release);

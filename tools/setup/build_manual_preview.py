@@ -12,8 +12,10 @@ import tempfile
 import build_setup as nsis
 
 CHANNEL = "manual-preview"
-TAG = "v1.0.15-preview.1"
-SETUP = "FloatingLyrics-1.0.15-Preview1-win64-Setup.exe"
+PREVIEW_REVISION = 2
+INSTALL_VERSION = f"1.0.{14+PREVIEW_REVISION}"
+TAG = f"v{nsis.VERSION}-preview.{PREVIEW_REVISION}"
+SETUP = f"FloatingLyrics-{nsis.VERSION}-Preview{PREVIEW_REVISION}-win64-Setup.exe"
 SUM = "preview-sha256.txt"
 MANIFEST = "preview-build.json"
 ORIGIN = "https://github.com/wadsxafc/lyrics-flowing"
@@ -46,8 +48,15 @@ def render_templates(tmp):
     launcher = replace(launcher, 'Name "浮词"', 'Name "' + START_GROUP + '"')
     launcher = replace(launcher, ' "ProductName" "浮词"', ' "ProductName" "' + START_GROUP + '"')
     launcher = replace(launcher, '"$LOCALAPPDATA\\FloatingLyrics-Branch-20261219"', '"$LOCALAPPDATA\\' + PROFILE + '"')
+    launcher = replace(launcher, 'VIProductVersion "1.0.15.0"', 'VIProductVersion "' + INSTALL_VERSION + '.0"')
+    for label in "FileVersion", "ProductVersion":
+        launcher = replace(launcher, ' "' + label + '" "1.0.15"', ' "' + label + '" "' + INSTALL_VERSION + '"')
     sources["launcher.nsi"] = launcher
     installer = sources["installer.nsi"]
+    installer = replace(installer, '!define VERSION "1.0.15"', '!define VERSION "' + INSTALL_VERSION + '"')
+    installer = replace(installer, 'VIProductVersion "1.0.15.0"', 'VIProductVersion "' + INSTALL_VERSION + '.0"')
+    for label in "FileVersion", "ProductVersion":
+        installer = replace(installer, ' "' + label + '" "1.0.15"', ' "' + label + '" "' + INSTALL_VERSION + '"')
     installer = replace(installer, '!define PRODUCT "浮词"', '!define PRODUCT "' + START_GROUP + '"')
     installer = replace(installer, ' "ProductName" "浮词"', ' "ProductName" "' + START_GROUP + '"')
     installer = replace(installer, r'"$LOCALAPPDATA\Programs\FloatingLyrics"', '"$LOCALAPPDATA\\Programs\\' + PROGRAM + '"')
@@ -55,7 +64,12 @@ def render_templates(tmp):
     installer = replace(installer, '"$SMPROGRAMS\\浮词（安装版）"', '"$SMPROGRAMS\\' + START_GROUP + '"')
     installer = replace(installer, 'OutFile "' + nsis.SETUP + '"', 'OutFile "' + SETUP + '"')
     sources["installer.nsi"] = installer
-    sources["upgrade.nsh"] = replace(sources["upgrade.nsh"], '"wadsxafc/lyrics-flowing/windows-x64"', '"' + FAMILY + '"')
+    upgrade = replace(sources["upgrade.nsh"], '"wadsxafc/lyrics-flowing/windows-x64"', '"' + FAMILY + '"')
+    # Preview1 already has an explicit Preview family/version receipt. Do not
+    # allow the stable channel's old legacy exceptions in this variant.
+    upgrade = replace(upgrade, '  StrCmp "$OldVersion" "1.0.13" legacy13\n  StrCmp "$OldVersion" "1.0.14" legacy14\n', '')
+    upgrade = replace(upgrade, '  legacy13:\n  StrCmp "$OldCommit" "c1d692c9b12fc34a4541f715b7d2c1b9d6cc5ecc" known done\n  legacy14:\n  StrCmp "$OldCommit" "e0f064b61adfe3f64a79f99a3fa0a838806d6200" known done\n', '')
+    sources["upgrade.nsh"] = upgrade
     for name, content in sources.items():
         if name.endswith(".nsi") and "RequestExecutionLevel user" not in content:
             raise ValueError("the Preview must be a per-user install")
@@ -79,7 +93,9 @@ def build(archive, out, compiler, commit, archive_digest):
         info = json.loads(stamp.read_text(encoding="utf-8"))
         if info.get("source") is not None or info.get("source_ref") is not None:
             raise ValueError("the preview must be built with --local-preview")
-        info.update(channel=CHANNEL, kind="manual Windows preview, separate installation", previewTag=TAG)
+        info.update(channel=CHANNEL, kind="Windows preview with isolated preview updates", previewTag=TAG,
+                    previewRevision=PREVIEW_REVISION, previewInstallVersion=INSTALL_VERSION,
+                    previewUpdater="github-preview-tags-v1")
         stamp.write_text(json.dumps(info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         render_templates(tmp)
         nsis.macros(tmp, rows, dirs)
@@ -102,9 +118,10 @@ def build(archive, out, compiler, commit, archive_digest):
                      "FloatingLyrics.exe": nsis.sha(tmp / "FloatingLyrics.exe")})
         (out / SUM).write_text(f"{digest} *{SETUP}\n", encoding="ascii")
         manifest = dict(channel=CHANNEL, prerelease=True, previewTag=TAG, version=nsis.VERSION,
+                        previewRevision=PREVIEW_REVISION, previewInstallVersion=INSTALL_VERSION,
                         appCommit=commit, sourceRepository=ORIGIN,
                         installationDirectory=r"%LOCALAPPDATA%\Programs" + "\\" + PROGRAM,
-                        profileDirectory=r"%LOCALAPPDATA%" + "\\" + PROFILE, updaterEligible=False,
+                        profileDirectory=r"%LOCALAPPDATA%" + "\\" + PROFILE, updaterEligible=True, stableUpdaterEligible=False,
                         installer=SETUP, installerBytes=setup.stat().st_size, setupSHA256=digest,
                         archiveSHA256=archive_digest, files=rows)
         (out / MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

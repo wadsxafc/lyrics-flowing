@@ -1,10 +1,15 @@
 'use strict';
 const fs=require('node:fs/promises');
 const path=require('node:path');
+const preview=require('./preview-update');
 const V='(0|[1-9]\\d{0,4})\\.(0|[1-9]\\d{0,4})\\.(0|[1-9]\\d{0,4})';
 const segment=new RegExp('^v('+V+')-([a-f0-9]{64})$');
 const receipt='.floating-lyrics-cache-v1.json';
-function manifest(rel){return JSON.stringify({owner:'wadsxafc/lyrics-flowing/update-cache-v1',version:rel.version,size:rel.size,sha256:rel.hash})+'\n';}
+function manifest(rel){
+  const isPreview=rel.channel===preview.CHANNEL;
+  return JSON.stringify({owner:isPreview?'wadsxafc/lyrics-flowing/preview-cache-v1':'wadsxafc/lyrics-flowing/update-cache-v1',
+    version:rel.version,size:rel.size,sha256:rel.hash,...(isPreview?{tag:rel.tag}:{})})+'\n';
+}
 async function regular(p){const st=await fs.lstat(p);if(!st.isFile()||st.isSymbolicLink()||st.nlink!==1)throw Error('更新缓存含有非普通文件。');return st;}
 async function boundedReceipt(dir){
   const filename=path.join(dir,receipt);if ((await regular(filename)).size>2048)throw Error('更新缓存标记异常。');
@@ -26,16 +31,20 @@ async function ownedDir(base,rel,plainDir) {
   if(await boundedReceipt(dir)!==manifest(rel))throw Error('不能确认该缓存属于浮词。');
   return dir;
 }
-async function listOwned(base,plainDir){
+async function listOwned(base,plainDir,previewChannel=false){
   try{await plainDir(base);}catch{return [];}
   const found=[];
   for(const leaf of (await fs.readdir(base)).slice(0,64)){
     const m=segment.exec(leaf);if(!m)continue;const dir=path.join(base,leaf);
     try{
       await plainDir(dir);const raw=await boundedReceipt(dir),j=JSON.parse(raw);
-      const data={version:m[1],hash:m[5],size:j.size};if(!Number.isSafeInteger(j.size)||j.size<128||j.size>300*1024*1024||manifest(data)!==raw)continue;
-      const name='FloatingLyrics-'+data.version+'-win64-Setup.exe';
-      found.push({dir,release:{...data,update:true,name,url:'https://github.com/wadsxafc/lyrics-flowing/releases/download/v'+data.version+'/'+name}});
+      const version=m[1],name='FloatingLyrics-'+version+'-win64-Setup.exe';
+      const identity=previewChannel?preview.forVersion(version):
+        {name,url:'https://github.com/wadsxafc/lyrics-flowing/releases/download/v'+version+'/'+name};
+      if(!identity)continue;
+      const data={...identity,version,hash:m[5],size:j.size};
+      if(!Number.isSafeInteger(j.size)||j.size<128||j.size>300*1024*1024||manifest(data)!==raw)continue;
+      found.push({dir,release:{...data,update:true}});
     }catch{/* Unknown and redirected folders are not ours. */}
   }
   return found;
