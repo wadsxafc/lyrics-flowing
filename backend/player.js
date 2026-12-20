@@ -84,7 +84,8 @@ const RESTART_TAIL_MS = 2200;
 const RESTART_HEAD_MS = 1800;
 const RESTART_CONFIRM_MIN_MS = 280;
 const RESTART_CONFIRM_MAX_MS = 1650;
-const RESTART_ECHO_MS = 1500;
+const RESTART_ECHO_MS = 850;
+const RESTART_ECHO_JITTER_MS = 45;
 // Windows recommends refreshing the published timeline every ~5s. A real,
 // visible clock may confirm a seek when the session keeps an older anchor.
 const SMTC_ACTIVE_EVIDENCE_MS = 6000;
@@ -1167,6 +1168,7 @@ class PlayerService extends EventEmitter {
     this.lastUiHash = '';
     this.lastUiVerifyHash = '';
     this.uiRun = crypto.randomUUID();
+    this.restartCandidate=null;
     this.uiFastStat.clear();
     this.uiFastSeen = 0;
     this.uiSlowSeen = 0;
@@ -1403,6 +1405,7 @@ class PlayerService extends EventEmitter {
         packet.uiSurface<this.uiSurface) return false;
     if (packet.uiSurface>this.uiSurface) {
       if (!advance) return true; // may be the future half of a pair, not proof
+      this.restartCandidate=null;
       if (this.uiSurface) {
         this.uiPendingFast=null;
         this.uiLastFast=null;
@@ -1523,9 +1526,17 @@ class PlayerService extends EventEmitter {
     // Keep this narrow proof independent of noisy fresh SMTC tail reposts.
     if (!sample.ok || !phase || now-at>RESTART_CONFIRM_MAX_MS ||
         sample.captureStartAt<Math.max(this.track.receivedAt,this.uiSettleUntil,this.playbackChangedAt)) return;
-    const old=this.restartCandidate;
+    // A geometry/visible target change invalidates earlier pixel proof.
+    // Omit-none legacy samples may pair only with legacy samples, and only
+    // while the active transport is unchanged.
+    if ((sample.uiRun!==undefined && sample.uiRun!==this.uiRun) ||
+        (sample.uiEpoch!==undefined && sample.uiEpoch!==this.smct?.uiEpoch) ||
+        (sample.uiSurface!==undefined && sample.uiSurface!==this.uiSurface)) return;
+    const scope=JSON.stringify([this.uiRun,this.smct?.uiEpoch,this.uiSurface,
+      sample.uiRun,sample.uiEpoch,sample.uiSurface,this.playbackChangedAt,this.positionRevision]);
+    const old=this.restartCandidate?.scope===scope ? this.restartCandidate : null;
     if (old && (at<=old.at || sample.captureStartAt<=old.end)) return;
-    const candidate={at,end:sample.captureEndAt,rate,phase,trackRevision:this.trackRevision};
+    const candidate={at,end:sample.captureEndAt,rate,phase,trackRevision:this.trackRevision,scope};
     const gap=old ? at-old.at : Infinity;
     const proof=old && old.trackRevision===candidate.trackRevision && old.rate===rate &&
       Math.abs(old.phase.durationMs-phase.durationMs)<=UI_DURATION_TOLERANCE_MS &&
@@ -1633,6 +1644,7 @@ class PlayerService extends EventEmitter {
 
   _applyPlaybackRate(rate, receivedAt) {
     if (!this.clock.setRate(rate, receivedAt)) return;
+    this.restartCandidate=null;
     this.playbackChangedAt = receivedAt;
     this.uiSync.discardPending(receivedAt);
     this.iniSync.clearPendingSeek();
@@ -1664,10 +1676,18 @@ class PlayerService extends EventEmitter {
     // the file was delivered later. It must not move the lyrics back.
     if (stamped && timestamp <= this.ocrSeekAt) return;
     const fence=this.restartFence;
-    if (fence && ((stamped && timestamp<=fence.seenAt) ||
-        (fence.source==='ocr' && playing && receivedAt-fence.arrivedAt<=RESTART_ECHO_MS &&
-         msg.positionMs===fence.staleSmtcPos && duration>=RESTART_MIN_DURATION_MS &&
-         msg.positionMs>=duration-RESTART_TAIL_MS))) return;
+    if (fence && stamped && timestamp<=fence.seenAt) return;
+    const echoesTail=old=>stamped && playing && Number.isFinite(old) &&
+      duration>=RESTART_MIN_DURATION_MS && Math.abs(duration-this.actualDurationMs)<=UI_DURATION_TOLERANCE_MS &&
+      msg.positionMs>=duration-RESTART_TAIL_MS && Math.abs(msg.positionMs-old)<=RESTART_ECHO_JITTER_MS;
+    // Reposted tail anchors can change by a few milliseconds while the player
+    // has already restarted. Do not let one reset corroboration, or briefly
+    // put the last lyric back. Different precise seeks still win immediately.
+    if (fence?.source==='ocr' && receivedAt-fence.arrivedAt<=RESTART_ECHO_MS &&
+        echoesTail(fence.staleSmtcPos)) return;
+    if (this.restartCandidate?.trackRevision===this.trackRevision &&
+        receivedAt-this.restartCandidate.at<=RESTART_CONFIRM_MAX_MS &&
+        this._nearTrackRestart(0,duration,receivedAt) && echoesTail(this.lastSmtcPositionMs)) return;
     const restarted=stamped && this._nearTrackRestart(msg.positionMs,duration,timestamp);
     if (restarted) {
       this._finishTrackRestart(Math.min(timestamp,receivedAt),receivedAt,'smtc');
@@ -1755,6 +1775,7 @@ class PlayerService extends EventEmitter {
     if (this.bridgeRestartDelay > 1500) this.bridgeRestartDelay = 1500; // recovered
     this.bridgeReady = true;
     this.bridgeError = '';
+    if (this.smct?.uiEpoch!==msg.uiEpoch) this.restartCandidate=null;
     this.smct = msg;
     this.rawNote = msg.note || '';
 

@@ -27,7 +27,7 @@ function player(t) {
       captureStartAt:at-9,captureEndAt:at+9,...other});
     return p.getPlayerState();
   }
-  return {p,epoch,duration,smtc,ocr,fetches:()=>fetches};
+  return {p,epoch,duration,smtc,ocr,setTime:ms=>{now=epoch+ms},fetches:()=>fetches};
 }
 test('repeat at same title: two compatible head captures defeat fresh but frozen SMTC tail',t=>{
   const f=player(t);const before=f.smtc(0,59_500);
@@ -42,7 +42,7 @@ test('repeat at same title: two compatible head captures defeat fresh but frozen
   assert.equal(replay.songKey,before.songKey);
   assert.equal(replay.trackRevision,before.trackRevision);
   assert.equal(f.fetches(),1);
-  const frozenAgain=f.smtc(1120,60_000);
+  const frozenAgain=f.smtc(1120,59_990);
   assert.equal(frozenAgain.positionRevision,replay.positionRevision);
   assert.ok(frozenAgain.positionMs<1500);
   // An in-flight previous-pass UI sample must not undo the restart.
@@ -99,4 +99,76 @@ test('loop timeline naturally selects the opening line in both LRC and KRC',t=>{
     assert.equal(activeIndex(lines,snapshotPosition(end,end.positionSampledAt)),2);
     assert.equal(activeIndex(lines,snapshotPosition(head,head.positionSampledAt)),0);
   }
+});
+
+function verifiedLane(f) {
+  const {p,epoch}=f;
+  p.uiRun='fixture-run';
+  let generation=0;
+  return function observe(ms,positionMs,surface,uiEpoch=7,run='fixture-run') {
+    const observedAt=epoch+ms-20;
+    const sample={stage:'fast',recognizer:'digits-roi',ok:true,observedAt,positionMs,durationMs:60_000,
+      uiRun:run,uiEpoch,uiSurface:surface,generation:++generation,captureStartAt:observedAt-9,
+      captureEndAt:observedAt+9};
+    const verifier={...sample,stage:'verify',recognizer:'windows-roi',verifiedClock:true};
+    const original=Date.now;
+    // Date is already a fixture-controlled mock. Move it to the synthetic receipt
+    // without applying a third sample or forcing an SMTC transition.
+    f.setTime(ms);
+    p._receiveFastStages(sample,verifier,original());
+    return p.getPlayerState();
+  };
+}
+
+test('fast verified repeat evidence never pairs two OCR surfaces or bridge epochs',t=>{
+  const f=player(t); const before=f.smtc(0,60_000,0,{uiEpoch:7});
+  const verified=verifiedLane(f);
+  assert.equal(verified(540,0,3).positionRevision,before.positionRevision);
+  assert.equal(verified(925,0,4).positionRevision,before.positionRevision);
+  f.smtc(1060,60_000,1060,{uiEpoch:8});
+  assert.equal(verified(1320,0,4,8).positionRevision,before.positionRevision);
+  const confirmed=verified(1650,0,4,8);
+  assert.equal(confirmed.positionRevision,before.positionRevision+1);
+  assert.equal(confirmed.restartPositionRevision,confirmed.positionRevision);
+});
+
+test('intervening explicit seek invalidates a pending first OCR head',t=>{
+  const f=player(t); const before=f.smtc(0,59_500,0,{uiEpoch:7});
+  const verified=verifiedLane(f);
+  assert.equal(verified(520,0,3).positionRevision,before.positionRevision);
+  const manual1=f.smtc(650,30000,650,{uiEpoch:7});
+  const manual2=f.smtc(750,59500,750,{uiEpoch:7});
+  assert.equal(manual2.positionRevision,manual1.positionRevision+1);
+  const after=verified(895,0,3);
+  assert.equal(after.positionRevision,manual2.positionRevision);
+  assert.ok(after.positionMs>59000);
+  const confirmed=verified(1220,0,3);
+  assert.equal(confirmed.positionRevision,manual2.positionRevision+1);
+});
+
+test('matching tail echo is bounded and genuine new exact tail seek wins immediately',t=>{
+  const f=player(t);const before=f.smtc(0,59500);
+  f.ocr(520,0);
+  // Reposted same tail during proof cannot reset the monotonic position revision.
+  const echoDuringProof=f.smtc(630,59512);
+  assert.equal(echoDuringProof.positionRevision,before.positionRevision);
+  const wrap=f.ocr(940,0);
+  assert.equal(wrap.positionRevision,before.positionRevision+1);
+  const echo=f.smtc(1000,59510);
+  assert.equal(echo.positionRevision,wrap.positionRevision);
+  assert.ok(echo.positionMs<1200);
+  const explicitTail=f.smtc(1090,58900);
+  assert.equal(explicitTail.positionMs,58900);
+  assert.equal(explicitTail.positionRevision,wrap.positionRevision+1);
+});
+
+test('near-identical precise tail is again allowed after the brief echo window',t=>{
+  const f=player(t);
+  f.smtc(0,59_500);
+  f.ocr(520,0);
+  const wrap=f.ocr(940,0);
+  assert.equal(wrap.restartPositionRevision,wrap.positionRevision);
+  const late=f.smtc(1840,59_510);
+  assert.equal(late.positionMs,59_510);
+  assert.equal(late.positionRevision,wrap.positionRevision+1);
 });
