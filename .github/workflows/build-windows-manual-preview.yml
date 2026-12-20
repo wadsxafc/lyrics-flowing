@@ -36,15 +36,15 @@ jobs:
           python -B tools/setup/build_manual_preview.py $zip $out --makensis $nsis --expected-commit $commit --expected-sha256 $zipSha
           if ($LASTEXITCODE -ne 0) { throw 'The manual preview Setup did not build.' }
           $info = Get-Content -LiteralPath (Join-Path $out 'preview-build.json') -Raw | ConvertFrom-Json
-          $setupName = 'FloatingLyrics-1.0.15-Preview4-win64-Setup.exe'
+          $setupName = 'FloatingLyrics-1.0.15-Preview5-win64-Setup.exe'
           $setup = Join-Path $out $setupName
           $file = Get-Item -LiteralPath $setup
           $version = $file.VersionInfo
           $winVersion = '{0}.{1}.{2}.{3}' -f $version.FileMajorPart, $version.FileMinorPart, $version.FileBuildPart, $version.FilePrivatePart
           if ($info.channel -cne 'manual-preview' -or $info.appCommit -cne $commit -or $info.updaterEligible -ne $true -or
               $info.stableUpdaterEligible -ne $false -or $info.prerelease -ne $true -or
-              $info.version -cne '1.0.15' -or $info.previewRevision -ne 4 -or $info.previewTag -cne 'v1.0.15-preview.4' -or
-              $info.previewInstallVersion -cne '1.0.18' -or $winVersion -cne '1.0.18.0' -or $info.installer -cne $setupName -or
+              $info.version -cne '1.0.15' -or $info.previewRevision -ne 5 -or $info.previewTag -cne 'v1.0.15-preview.5' -or
+              $info.previewInstallVersion -cne '1.0.19' -or $winVersion -cne '1.0.19.0' -or $info.installer -cne $setupName -or
               $file.Length -ne $info.installerBytes -or
               (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ine $info.setupSHA256) {
             throw 'Preview output does not match the source and build receipt.'
@@ -60,6 +60,6 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           path: |
-            ${{ runner.temp }}/floating-manual-preview/FloatingLyrics-1.0.15-Preview4-win64-Setup.exe
+            ${{ runner.temp }}/floating-manual-preview/FloatingLyrics-1.0.15-Preview5-win64-Setup.exe
             ${{ runner.temp }}/floating-manual-preview/preview-sha256.txt
             ${{ runner.temp }}/floating-manual-preview/preview-build.json
