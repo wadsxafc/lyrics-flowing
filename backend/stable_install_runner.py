@@ -239,81 +239,110 @@ def supervise(*, api, parent, installer, tx, expires, token, version, old_versio
     return {"stage": "restored", "code": code, "version": old_version}
 
 
-def main(api):
+def main(make_api=Windows):
     tx = Path(__file__).resolve().parent
     records = {}
     token = tx.name.removeprefix("handoff-")
-    local = Path(os.environ["LOCALAPPDATA"])
-    cache = local / "FloatingLyrics-UpdateCache"
-    root = local / "Programs" / "FloatingLyrics"
-    parent = installer = slot = None
-    need(TOKEN.fullmatch(token) and tx.name == "handoff-" + token, "Unexpected updater transaction")
-    for directory_path in (local, cache, tx.parent, tx):
-        directory(directory_path)
-    req = ini(tx / "request.ini", "Handoff")
-    version, old_version, old_commit = req["TargetVersion"], req["OldVersion"], req["OldCommit"]
-    target_sha, old_launcher_sha = req["TargetSHA256"], req["OldLauncherSHA256"]
-    need(req["Format"] == FORMAT and req["Token"] == token and VERSION.fullmatch(version)
-         and VERSION.fullmatch(old_version) and COMMIT.fullmatch(old_commit)
-         and SHA.fullmatch(target_sha) and SHA.fullmatch(old_launcher_sha), "Unverified updater request")
-    need(tuple(map(int, version.split("."))) > tuple(map(int, old_version.split("."))), "Not an upgrade")
-    need(tx.parent == cache / ("v" + version + "-" + target_sha), "Unexpected package location")
-    package = "FloatingLyrics-" + version + "-win64-Setup.exe"
-    exe = tx.parent / package
-    url = ORIGIN + "/releases/download/v" + version + "/" + package
-    size, expires, pid = map(int, (req["TargetSize"], req["Expires"], req["ParentPid"]))
-    need(128 <= size <= 300 * 1024 * 1024 and time.time() < expires <= time.time() + 130 and pid > 0, "Expired or malformed request")
-
+    parent = installer = slot = api = None
+    persist = False
+    phase = "token"
+    # Early startup reports only safe protocol fields. Do not write any file
+    # until we have checked that the working directory is the app-owned cache.
     def emit(stage, **fields):
         row = dict(format=FORMAT, token=token, stage=stage, **fields)
-        try:
-            with (tx / "runner-trace.jsonl").open("a", encoding="ascii") as log:
-                log.write(json.dumps(row, separators=(",", ":")) + "\n")
-        except OSError:
-            pass
+        if persist:
+            try:
+                with (tx / "runner-trace.jsonl").open("a", encoding="ascii") as log:
+                    log.write(json.dumps(row, separators=(",", ":")) + "\n")
+            except OSError:
+                pass
         try:
             print(json.dumps(row, separators=(",", ":")), flush=True)
         except OSError:
             pass  # Shell/Setup supervision cannot depend on the old app still running.
 
     try:
+        need(TOKEN.fullmatch(token) and tx.name == "handoff-" + token, "Unexpected updater transaction")
+        emit("python-imports-ok")
+        phase = "known-folder-and-cwd"
+        local = Path(os.environ["LOCALAPPDATA"])
+        cache = local / "FloatingLyrics-UpdateCache"
+        root = local / "Programs" / "FloatingLyrics"
+        for directory_path in (local, cache, tx.parent, tx):
+            directory(directory_path)
+        need(tx.parent.parent == cache and Path.cwd() == tx, "Wrong native worker directory")
+        need(Path(sys.executable).resolve(strict=True) == tx / "python.exe", "Wrong native worker executable")
+        persist = True
+        emit("working-directory-verified")
+        phase = "request-ini"
+        req = ini(tx / "request.ini", "Handoff")
+        version, old_version, old_commit = req["TargetVersion"], req["OldVersion"], req["OldCommit"]
+        target_sha, old_launcher_sha = req["TargetSHA256"], req["OldLauncherSHA256"]
+        need(req["Format"] == FORMAT and req["Token"] == token and VERSION.fullmatch(version)
+             and VERSION.fullmatch(old_version) and COMMIT.fullmatch(old_commit)
+             and SHA.fullmatch(target_sha) and SHA.fullmatch(old_launcher_sha), "Unverified updater request")
+        need(tuple(map(int, version.split("."))) > tuple(map(int, old_version.split("."))), "Not an upgrade")
+        need(tx.parent == cache / ("v" + version + "-" + target_sha), "Unexpected package location")
+        package = "FloatingLyrics-" + version + "-win64-Setup.exe"
+        exe = tx.parent / package
+        url = ORIGIN + "/releases/download/v" + version + "/" + package
+        size, expires, pid = map(int, (req["TargetSize"], req["Expires"], req["ParentPid"]))
+        need(128 <= size <= 300 * 1024 * 1024 and time.time() < expires <= time.time() + 130 and pid > 0, "Expired or malformed request")
+        emit("request-validated")
+        phase = "native-libraries"
+        api = make_api()
+        emit("runtime-ready")
+        phase = "supervisor-slot"
         slot = api.supervisor_slot()
+        emit("supervisor-slot-acquired")
+        phase = "parent-process"
         parent = api.parent(pid)
         need(not api.done(parent), "The initiating application is no longer open")
+        emit("parent-process-verified")
+        phase = "previous-installed-receipt"
         receipt(root, old_version, old_commit, old_launcher_sha, api.read_registry)
+        emit("previous-installation-verified")
+        phase = "setup-pe-size-sha"
         pe(exe, size)
         need(digest(exe, size) == target_sha, "Installer bytes differ just before Windows handoff")
+        emit("setup-bytes-verified")
+        phase = "setup-zone"
         expected_zone = ("[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=" + url + "\r\n").encode("ascii")
         with open(str(exe) + ":Zone.Identifier", "rb") as zone:
             need(zone.read(2048) == expected_zone, "The Internet origin mark is missing or altered")
         need(not api.done(parent) and time.time() < expires, "The verified update request expired")
+        phase = "normal-windows-shell"
         # /S affects this project's NSIS wizard only. The user's app-button
         # consent is already recorded; Windows retains its normal trust UI.
         emit("before-windows-shell", zone=3)
         installer = api.launch(exe, "/S /FiciUpdate=" + token)
         emit("windows-opened")
+        phase = "setup-supervision"
         records = supervise(api=api, parent=parent, installer=installer, tx=tx, expires=expires,
                             token=token, version=version, old_version=old_version, old_commit=old_commit,
                             old_launcher_sha=old_launcher_sha, root=root, emit=emit)
     except (OSError, ValueError, KeyError, configparser.Error) as error:
         code = int(getattr(error, "winerror", 0) or 0)
-        records = {"stage": "rejected" if code == 1223 else "failed", "code": code, "type": type(error).__name__}
+        records = {"stage": "rejected" if code == 1223 else "failed", "code": code,
+                   "type": type(error).__name__, "phase": phase}
     finally:
-        api.close(installer)
-        api.close(parent)
-        api.close(slot)
+        if api:
+            api.close(installer)
+            api.close(parent)
+            api.close(slot)
+            api.ole.CoUninitialize()
         if records:
             terminal = dict(format=FORMAT, token=token, **records)
-            pending = tx / "runner-result-tmp.json"
-            with pending.open("x", encoding="ascii") as f:
-                json.dump(terminal, f, separators=(",", ":"))
-            pending.rename(tx / "runner-result.json")
+            if persist:
+                try:
+                    pending = tx / "runner-result-tmp.json"
+                    with pending.open("x", encoding="ascii") as f:
+                        json.dump(terminal, f, separators=(",", ":"))
+                    pending.rename(tx / "runner-result.json")
+                except OSError:
+                    pass
             emit(**records)
 
 
 if __name__ == "__main__":
-    windows = Windows()
-    try:
-        main(windows)
-    finally:
-        windows.ole.CoUninitialize()
+    main()

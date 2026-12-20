@@ -93,12 +93,34 @@ async function pruneStaleRuns(cache,now=Date.now) {
   }
 }
 
+// Native bootstrap stderr can contain absolute paths or environment details.
+// Keep at most the classification, never the raw diagnostic text.
+function pythonDiagnostic(stderr) {
+  const known=new Set(['ctypes','_ctypes','_hashlib','hashlib','encodings','configparser','struct','winreg']);
+  const module=/No module named ['"]([A-Za-z_][A-Za-z_0-9]*)['"]/.exec(stderr)?.[1];
+  if(module)return known.has(module)?'missing-module:'+module:'missing-module:other';
+  if(/Fatal Python error|init_fs_encoding|failed to get the Python codec/i.test(stderr))return 'python-bootstrap';
+  if(/DLL load failed|could not find module|not a valid Win32 application/i.test(stderr))return 'windows-library-load';
+  if(/can't open file|could not open the specified file/i.test(stderr))return 'entry-file';
+  if(/PermissionError|Access is denied/i.test(stderr))return 'permission-denied';
+  return stderr?'other-python-stderr':'no-stderr';
+}
+const errorCode=e=>typeof e?.code==='string'&&/^[A-Z0-9_]+$/.test(e.code)&&e.code.length<=35?e.code:'rejected';
+const nativeEvents=new Set([
+  'python-imports-ok','runtime-ready','working-directory-verified','request-validated','supervisor-slot-acquired',
+  'parent-process-verified','previous-installation-verified','setup-bytes-verified','before-windows-shell',
+  'windows-opened','ready','rejected','failed','installed','restored',
+]);
+
 function stableInstaller({exe,local,commit,current,launch=spawn,clock=Date.now,token=()=>randomBytes(16).toString('hex'),waitMs=WAIT_FOR_WINDOWS_MS,log=()=>{}}){
   const cache=path.join(local,'FloatingLyrics-UpdateCache');
   const root=path.join(local,'Programs','FloatingLyrics');
   const installed=path.join(root,'engine','resources','app');
   return async (ready,{state,releaseLock})=>{
     const release=ready.release,t=token(),start=clock();
+    const report=(event,code=0)=>{try{log(event,code);}catch{}};
+    let checkpoint='canonical-package-origin',tx;
+    try {
     must(TOKEN.test(t)&&COMMIT.test(commit)&&VERSION.test(current)&&VERSION.test(release.version)
       &&SHA.test(release.hash)&&Number.isSafeInteger(release.size)&&release.size>=128,'Invalid verified release.');
     must(eq(exe,path.join(root,'engine','FloatingLyrics.exe')),'The installer runner must be from the real installed app.');
@@ -107,48 +129,77 @@ function stableInstaller({exe,local,commit,current,launch=spawn,clock=Date.now,t
     must(release.name===filename&&eq(ready.target,path.join(dir,filename)),'Unexpected verified executable path.');
     const expectedUrl='https://github.com/wadsxafc/lyrics-flowing/releases/download/v'+release.version+'/'+filename;
     must(release.url===expectedUrl,'Unexpected verified executable source.');
-    for(const p of [local,cache,dir,root,path.dirname(exe),path.dirname(installed),installed,
-      path.join(installed,'backend'),path.join(installed,'runtime'),path.join(installed,'runtime','python')])await plainDir(p);
+    const dirs=[
+      ['known-folder',local],['update-cache',cache],['release-cache',dir],['installed-root',root],
+      ['installed-engine',path.dirname(exe)],['installed-resources',path.dirname(installed)],
+      ['installed-app',installed],['backend',path.join(installed,'backend')],
+      ['runtime',path.join(installed,'runtime')],['runtime-python',path.join(installed,'runtime','python')],
+    ];
+    for(const [label,p] of dirs){checkpoint='plain-directory-'+label;await plainDir(p);}
+    checkpoint='installed-receipt-manifest';
     const receipt=readIni(await regular(path.join(root,'.fici-install.ini'),8192),'Package');
     const own=await regular(path.join(root,'.fici-program-files.json'),2*1024*1024);
     const manifest=JSON.parse(own);
     must(receipt.Commit===commit&&receipt.Version===current&&receipt.Family===family&&receipt.PayloadSHA===sha(own)
       &&manifest.family===family&&manifest.sourceCommit===commit,'Base installer receipt is inconsistent.');
     must(SHA.test(manifest.files['FloatingLyrics.exe']||''),'Missing initial launcher hash.');
-    const tx=path.join(dir,'handoff-'+t);
-    await fs.mkdir(tx,{mode:0o700});
-    try{
+    checkpoint='transaction-create';
+    const fresh=path.join(dir,'handoff-'+t);
+    await fs.mkdir(fresh,{mode:0o700});
+    tx=fresh;
       for(const leaf of runtime) {
+        checkpoint='copy-'+leaf;
         await copyTrusted(path.join(installed,'runtime','python',leaf),path.join(tx,leaf),
           manifest.files['engine/resources/app/runtime/python/'+leaf]);
       }
+      checkpoint='copy-runner-script';
       await copyTrusted(path.join(installed,'backend',helper),path.join(tx,helper),
         manifest.files['engine/resources/app/backend/'+helper]);
+      checkpoint='write-request';
       await fs.writeFile(path.join(tx,'request.ini'),iniText({
         Format:FORMAT,Token:t,OldVersion:current,OldCommit:commit,OldLauncherSHA256:manifest.files['FloatingLyrics.exe'],
         TargetVersion:release.version,TargetSHA256:release.hash,TargetSize:String(release.size),
         Expires:String(Math.ceil((start+waitMs)/1000)),ParentPid:String(process.pid),
       }),{flag:'wx',mode:0o600});
-    } catch(error) { await clearKnownRunner(tx,true);throw error; }
+      report('update-native-prepared','verified-runtime-and-request');
+    } catch(error) {
+      report('update-native-preflight-rejected',checkpoint+':'+errorCode(error));
+      if(tx)await clearKnownRunner(tx,true);
+      throw error;
+    }
 
     let child;
     try { child=launch(path.join(tx,'python.exe'),['-I','-B',path.join(tx,helper)],{
-      cwd:tx,shell:false,windowsHide:true,detached:true,stdio:['ignore','pipe','ignore'],
-    }); } catch(error) { await clearKnownRunner(tx,true);throw error; }
-    let granted=false,expired=false,seenReady=false,closed=false,buffer='';
+      cwd:tx,shell:false,windowsHide:true,detached:true,stdio:['ignore','pipe','pipe'],
+    }); } catch(error) {
+      report('update-spawn-rejected',errorCode(error));
+      await clearKnownRunner(tx,true);
+      throw error;
+    }
+    let granted=false,expired=false,seenReady=false,closed=false,exited=false,buffer='',stderr='';
+    let lastStage='no-python-frame';
+    child.stderr?.setEncoding('utf8');
+    child.stderr?.on('data',chunk=>{if(stderr.length<2048)stderr+=chunk.slice(0,2048-stderr.length);});
+    child.once('spawn',()=>report('update-runner-process-created','copied-runtime-detached'));
+    child.once('exit',(code,signal)=>{
+      exited=true;
+      report('update-runner-native-exit',Number.isInteger(code)?code:signal==='SIGTERM'? 'terminated':'unknown');
+    });
     return new Promise(resolve=>{
       const timer=setTimeout(()=>{
         expired=true;
-        if(!granted&&!closed)state('shell-pending');
+        if(!granted&&!closed){report('update-native-deadline',lastStage);state('shell-pending');}
       },Math.max(1,waitMs-(clock()-start)));
       timer.unref?.();
       async function readyToCommit(msg){
-        if(seenReady||closed||expired||clock()>=start+waitMs)return;
+        if(seenReady||closed||exited||expired||clock()>=start+waitMs)return;
         seenReady=true;
         try{
           const r=readIni(await regular(path.join(tx,'ready.ini'),2048),'Handoff');
-          if(closed||expired||clock()>=start+waitMs||r.Token!==t||r.TargetVersion!==release.version
-              ||!COMMIT.test(r.TargetCommit||'')||r.TargetCommit!==msg.commit)return;
+          if(closed||exited||expired||clock()>=start+waitMs||r.Token!==t||r.TargetVersion!==release.version
+              ||!COMMIT.test(r.TargetCommit||'')||r.TargetCommit!==msg.commit){
+            report('update-ready-proof-rejected','state-or-receipt-mismatch');return;
+          }
           // releaseLock uses this synchronous, tiny create as its exact commit
           // point. Only afterwards can the old Electron process start quitting.
           granted=releaseLock(()=>{
@@ -156,15 +207,16 @@ function stableInstaller({exe,local,commit,current,launch=spawn,clock=Date.now,t
             must(!sync.existsSync(grant),'A cutover grant already exists.');
             sync.writeFileSync(pending,iniText({Token:t,TargetCommit:r.TargetCommit}),{flag:'wx',mode:0o600});
             sync.renameSync(pending,grant); // The installer never reads a partial grant.
-            clearTimeout(timer);child.unref?.();child.stdout?.unref?.();
+            clearTimeout(timer);child.unref?.();child.stdout?.unref?.();child.stderr?.unref?.();
           });
-        }catch(error){log('update-commit-not-granted',error?.name||'Error');}
+        }catch(error){report('update-commit-not-granted',errorCode(error));}
       }
       function result(event,msg) {
-        if(msg.token!==t)return;
+        if(msg.token!==t||!nativeEvents.has(event))return;
+        lastStage=event;
+        report('update-runner-'+event,Number.isSafeInteger(msg.code)?msg.code:0);
         if(event==='windows-opened'&&!expired)state('installer-preparing');
         if(event==='ready')void readyToCommit(msg);
-        if(event==='rejected'||event==='failed')log('update-'+event,Number.isSafeInteger(msg.code)?msg.code:0);
       }
       child.stdout?.setEncoding('utf8');
       child.stdout?.on('data',chunk=>{
@@ -175,16 +227,20 @@ function stableInstaller({exe,local,commit,current,launch=spawn,clock=Date.now,t
           try {const body=JSON.parse(l);if(body?.format===FORMAT)result(body.stage,body);}catch{}
         }
       });
-      function ended(error) {
+      function ended(error,code) {
         if(closed)return;
         closed=true;clearTimeout(timer);
-        if(error)log('update-runner-not-started',error?.code||'Error');
+        if(error)report('update-runner-not-started',errorCode(error));
+        if(!granted) {
+          report('update-runner-bootstrap-class',pythonDiagnostic(stderr));
+          report('update-runner-closed-without-grant',lastStage+':'+(Number.isInteger(code)?code:'no-code'));
+        }
         void clearKnownRunner(tx);
         resolve(granted);
       }
       child.once('error',ended);
-      child.once('close',()=>ended());
+      child.once('close',code=>ended(null,code));
     });
   };
 }
-module.exports={FORMAT,WAIT_FOR_WINDOWS_MS,stableInstaller,pruneStaleRuns,iniText,readIni,runtime,helper};
+module.exports={FORMAT,WAIT_FOR_WINDOWS_MS,stableInstaller,pruneStaleRuns,iniText,readIni,runtime,helper,pythonDiagnostic};

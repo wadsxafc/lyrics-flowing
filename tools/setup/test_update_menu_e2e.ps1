@@ -62,7 +62,12 @@ const net={request(opt){
 }};
 const target=p.join(process.env.LOCALAPPDATA,'FloatingLyrics-UpdateCache','v'+to+'-'+cfg.sha,name);
 const noLegacyShell=()=>{trace('wrong-shell-adapter');throw Error('Expected the installed supervisor, not the historical shell adapter.');};
-let api;
+let api,terminal='';
+const terminalDiagnostics=new Set(['update-revalidation-rejected','update-native-preflight-rejected','update-spawn-rejected','update-runner-closed-without-grant','update-driver-terminal']);
+function nativeLog(event,code){
+  trace(event,{code});
+  if(terminalDiagnostics.has(event)&&!terminal)terminal=event+':'+code;
+}
 (async()=>{
  assert.equal(process.platform,'win32');assert.equal(from,cfg.from);
  assert.equal(process.execPath.toLowerCase(),cfg.engine.toLowerCase());assert.ok(redirects(cdn));
@@ -80,7 +85,7 @@ let api;
      }}
    },
    formalInApp:true,visible:()=>true,refresh:()=>{},notify:()=>{},prefs:{enabled:true,lastChecked:0},save:()=>{},
-   saveDismissed:v=>trace('user-deferred-version',{version:v}),log:(event,code)=>trace(event,{code}),
+   saveDismissed:v=>trace('user-deferred-version',{version:v}),log:nativeLog,
    quit:()=>{assert.equal(stats.dialog,2);assert.equal(stats.metadata,2);assert.equal(stats.asset,1);stats.quit++;trace('old-process-released-after-native-stage',stats);api.dispose();process.exit(0);},
  });
  assert.equal(api.item().label,'检查更新');assert.equal('submenu' in api.item(),false);
@@ -90,7 +95,11 @@ let api;
  assert.ok(!fs.readdirSync(p.dirname(target)).some(e=>e.startsWith('handoff-')),'Later must not start a supervisor');
  trace('later-kept-app-open');
  api.item().click();
- await wait(()=>false,155000,'The installed Windows supervisor did not release the old process. No OS permission was bypassed.');
+ await wait(()=>terminal,155000,'The installed Windows supervisor did not release the old process. No OS permission was bypassed.');
+ // Fail early for a classified preflight/spawn/exit, but keep a pending
+ // true Windows consent request bounded without fabricating any outcome.
+ await new Promise(resolve=>setTimeout(resolve,250));
+ throw Error('Native handoff was rejected before cutover: '+terminal);
 })().catch(err=>{trace('failed',{message:err.message,stats});api?.dispose();console.error(err.message);process.exit(1);});
 '@ | Set-Content -LiteralPath $js -Encoding utf8NoBOM
 @{from=$FromVersion;to=$NextVersion;state=$state;sha=$sha;asset=$asset;engine=$engine;size=(Get-Item -LiteralPath $asset).Length} | ConvertTo-Json -Compress | Set-Content -LiteralPath $cfgPath -Encoding utf8NoBOM
@@ -138,7 +147,9 @@ try {
  foreach($known in 'trace.jsonl','menu-host.stderr'){
    $p=Join-Path $state $known;if(Test-Path -LiteralPath $p -PathType Leaf){Get-Content -LiteralPath $p -Tail 25}
  }
- foreach($run in @(Transactions)){
+ $runs=@(Transactions)
+ ('Native supervisor transaction count: '+$runs.Count)
+ foreach($run in $runs){
    foreach($leaf in 'runner-trace.jsonl','runner-result.json'){
      $p=Join-Path $run.FullName $leaf;if(Test-Path -LiteralPath $p -PathType Leaf){Get-Content -LiteralPath $p -Tail 25}
    }

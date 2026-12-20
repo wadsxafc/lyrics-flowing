@@ -95,7 +95,7 @@ function attachUpdater({electron,refresh,notify,quit,prefs,save,disabledForRun=f
     get:installed?chromeGet(net,session.fromPartition(preview?'floating-lyrics-preview-updates':'floating-lyrics-official-updates',{cache:false})):undefined,
     cache:local?path.join(local,preview?'FloatingLyrics-PreviewUpdateCache':'FloatingLyrics-UpdateCache'):null,
     open:p=>shell.openPath(p),reveal:p=>shell.showItemInFolder(p),copyFolder:p=>clipboard.writeText(p),
-    quit,installDriver,enabled:prefs.enabled,lastChecked:prefs.lastChecked,save});
+    quit,installDriver,updateLog:log,enabled:prefs.enabled,lastChecked:prefs.lastChecked,save});
   const timers=[];let notice='',asking=false;
   // Preview keeps its independent revision/channel/UI. The installed formal
   // application opts into the same single-control UI on each actual launch.

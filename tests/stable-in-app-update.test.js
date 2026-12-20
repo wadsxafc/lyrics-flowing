@@ -9,7 +9,7 @@ const {EventEmitter}=require('node:events');
 const {createHash}=require('node:crypto');
 const {Updater,ORIGIN,ENDPOINT}=require('../backend/verified-update');
 const {stablePrompt}=require('../backend/stable-update-prompt');
-const {stableInstaller,FORMAT,runtime,helper,iniText}=require('../backend/stable-installer');
+const {stableInstaller,FORMAT,runtime,helper,iniText,pythonDiagnostic}=require('../backend/stable-installer');
 const c='a'.repeat(40),next='b'.repeat(40),token='c'.repeat(32),family='wadsxafc/lyrics-flowing/windows-x64';
 const sha=d=>createHash('sha256').update(d).digest('hex');
 const pe=Buffer.alloc(192);pe.write('MZ');pe.writeUInt32LE(128,60);pe.writeUInt32LE(0x4550,128);pe.writeUInt16LE(0x14c,132);
@@ -181,4 +181,30 @@ test('real JS driver refuses a tampered installed Python instead of falling back
   await fs.writeFile(path.join(f.py,'python.exe'),'changed');
   const run=stableInstaller({...f.opts,launch:()=>assert.fail('unverified native launch')});
   await assert.rejects(run(f.ready,{state:()=>{},releaseLock:()=>assert.fail('not ready')}),/modified/);
+});
+
+
+test('diagnostics strip raw stderr, account paths and arbitrary module names',()=>{
+  const raw="Traceback C:\\Users\\private\\token.py: ModuleNotFoundError: No module named 'encodings'";
+  assert.equal(pythonDiagnostic(raw), 'missing-module:encodings');
+  assert.equal(pythonDiagnostic("No module named 'private_project'"), 'missing-module:other');
+  assert.equal(pythonDiagnostic('no raw local path here'), 'other-python-stderr');
+});
+test('a detached runtime that dies before a Windows frame reports its real phase and cannot close the app',async t=>{
+  const f=await installedTree(t);
+  const child=new EventEmitter(),launched=notYet(),log=[];
+  child.stdout=new PassThrough();child.stderr=new PassThrough();
+  const run=stableInstaller({...f.opts,launch:()=>{launched.resolve();return child;},log:(...row)=>log.push(row)});
+  const finished=run(f.ready,{state:()=>{},releaseLock:()=>assert.fail('no native readiness')});
+  await launched.promise;await wait();
+  child.emit('spawn');child.stderr.write("Runtime path private: No module named '_ctypes'\\n");
+  child.emit('exit',1,null);child.emit('close',1);
+  assert.equal(await finished,false);
+  assert.deepEqual(log,[
+    ['update-native-prepared','verified-runtime-and-request'],
+    ['update-runner-process-created','copied-runtime-detached'],
+    ['update-runner-native-exit',1],
+    ['update-runner-bootstrap-class','missing-module:_ctypes'],
+    ['update-runner-closed-without-grant','no-python-frame:1'],
+  ]);
 });

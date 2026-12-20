@@ -153,8 +153,8 @@ function managedInstall(platform, arch, packaged, exe, local, commit, expected, 
 }
 
 class Updater extends EventEmitter {
-  constructor({current, installed, get, cache, mark=internetMark, open, reveal, copyFolder, quit, installDriver=null, handoffMs=18000, now=Date.now, enabled=true,lastChecked=0, save=()=>{},previewChannel=false}) {
-    super();Object.assign(this,{current,installed,get,cache,mark,open,revealFile:reveal,copyFolder,quit,installDriver,handoffMs,now,enabled,lastChecked,save,previewChannel});
+  constructor({current, installed, get, cache, mark=internetMark, open, reveal, copyFolder, quit, installDriver=null, updateLog=()=>{}, handoffMs=18000, now=Date.now, enabled=true,lastChecked=0, save=()=>{},previewChannel=false}) {
+    super();Object.assign(this,{current,installed,get,cache,mark,open,revealFile:reveal,copyFolder,quit,installDriver,updateLog,handoffMs,now,enabled,lastChecked,save,previewChannel});
     this.state={phase:'idle',latest:'',percent:0};this.job=null;this.ready=null;this.ctrl=null;this.installing=false;this.handoff=null;this.stopped=false;
   }
   stateTo(phase,fields={}){this.state={...this.state,phase,error:'',folderCopied:false,...fields};this.emit('state',this.state);}
@@ -201,10 +201,21 @@ class Updater extends EventEmitter {
     ['shell-error','shell-pending','shell-late','folder-shown','folder-copied'].includes(this.state.phase);}
   async revalidate({release,target}) {
     // A withdrawn/replaced asset is neither opened nor selected in Explorer.
-    const fresh=await metadata(this.get,this.current,AbortSignal.timeout(15000),this.previewChannel);
-    if(!fresh.update||fresh.hash!==release.hash||fresh.size!==release.size||fresh.url!==release.url) fail('官方发布已变更，请重新检查。');
-    await plainDir(this.cache);await plainDir(path.dirname(target));await verify(target,release);
-    await this.mark(target,release);
+    let phase='official-metadata';
+    try {
+      const fresh=await metadata(this.get,this.current,AbortSignal.timeout(15000),this.previewChannel);
+      if(!fresh.update||fresh.hash!==release.hash||fresh.size!==release.size||fresh.url!==release.url) fail('官方发布已变更，请重新检查。');
+      phase='owned-cache-directory';
+      await plainDir(this.cache);await plainDir(path.dirname(target));
+      phase='setup-pe-size-sha';
+      await verify(target,release);
+      phase='setup-origin-mark';
+      await this.mark(target,release);
+      if(this.installDriver)try{this.updateLog('update-revalidation-passed',phase);}catch{}
+    }catch(error){
+      if(this.installDriver)try{this.updateLog('update-revalidation-rejected',phase);}catch{}
+      throw error;
+    }
   }
   reveal() {return this.fallback(p=>this.revealFile(p),'folder-shown');}
   copyVerifiedFolder() {
@@ -252,7 +263,9 @@ class Updater extends EventEmitter {
               return true;
             },
           });
-        } catch {/* A missing/untrusted runner must not close the current app. */}
+        } catch {/* A missing/untrusted runner must not close the current app. */
+          try{this.updateLog('update-driver-terminal','could-not-start');}catch{}
+        }
         if(!granted&&this.handoff===attempt){
           this.handoff=null;
           if(!this.stopped)this.stateTo('shell-error');
