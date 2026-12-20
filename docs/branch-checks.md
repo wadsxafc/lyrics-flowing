@@ -35,5 +35,5 @@
 
 ## 封面取景回归
 
-- 在真实 Electron 的素材 Demo 中长按封面再拖动，关闭和重开后应回到同一取景，并且暂停的歌词和原始播放位置不受影响。安装 Playwright 后可运行 `node --test tools/smoke-cover-electron.cjs`。无桌面服务的 Linux 使用 `ELECTRON_HEADLESS=1`；仅测试入口替换缺失的系统托盘与单实例锁，真实窗口、IPC 和磁盘读写照常使用。
+- 在真实 Electron 的素材 Demo 中直接按住左键拖封面，关闭和重开后应回到同一取景，并且暂停的歌词和原始播放位置不受影响。安装 Playwright 后可运行 `node --test tools/smoke-cover-electron.cjs`。无桌面服务的 Linux 使用 `ELECTRON_HEADLESS=1`；仅测试入口替换单实例锁，真实窗口、IPC 和磁盘读写照常使用。
 - 快速切换 A、B、C 时，B 的图片解码晚到也不会把 A 的取景写进 B。封面 URL 或图片身份相同才共享取景；如果播放器没有封面信息，旧图可以暂时填背景，但不会被保存为新歌的封面。拖动某一轴时，如果另一轴在当前窗口没有可移动范围，仍保留其原有取景值。
