@@ -129,15 +129,22 @@ test('right-click: per-song adjustment leaves audio position alone and survives 
   },at);
 });
 
-test('visible window button, keyboard and right-click open the same live settings and release menu', {timeout:65000},async t=>{
+test('Alt+M and right-click open the same live menu with no permanent button or badge', {timeout:65000},async t=>{
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'fici-menu-native-'));
   t.after(()=>fs.rmSync(temp,{recursive:true,force:true}));
   await session(temp,'paused',async({page,openMenu,readMenu,action,app})=>{
+    assert.equal(await page.locator('#windowMenu, .window-menu, [data-update-ready]').count(),0);
+    assert.equal(await page.locator('.window-drag').evaluate(el=>getComputedStyle(el).getPropertyValue('app-region')||
+      getComputedStyle(el).getPropertyValue('-webkit-app-region')),'drag');
     const right=await openMenu();
-    assert.ok(rowLabels(right).includes('版本与更新'));assert.doesNotMatch(JSON.stringify(right),/隐藏到托盘|显示浮词|诊断/);
-    await app.evaluate(()=>{globalThis.__fixtureMenu=null;}); await page.getByRole('button',{name:/菜单/}).click();
+    const updater=right.find(i=>i.label==='版本与更新');
+    assert.ok(rowLabels(updater?.children).some(x=>x.startsWith('当前 ')));
+    assert.ok(rowLabels(updater?.children).includes('复制官方下载页'));
+    assert.doesNotMatch(JSON.stringify(right),/隐藏到托盘|显示浮词|诊断/);
+    await app.evaluate(()=>{globalThis.__fixtureMenu=null;}); await page.keyboard.press('Alt+m');
     await expectMenu(); assert.deepEqual(await readMenu(),right);
-    await action(['窗口置顶']); await page.keyboard.press('Alt+m'); await expectMenu();
+    await action(['窗口置顶']);
+    await app.evaluate(()=>{globalThis.__fixtureMenu=null;}); await page.keyboard.press('Alt+m'); await expectMenu();
     assert.ok((await readMenu()).find(x=>x.label==='窗口置顶').checked);
     await action(['封面清晰度','清晰']); await page.waitForFunction(()=>document.body.dataset.backdrop==='sharp');
     await openMenu();await action(['歌词布局','集中']);await page.waitForFunction(()=>document.body.dataset.lyricLayout==='center');

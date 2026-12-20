@@ -662,7 +662,6 @@ function sendPlaybackSnapshot() {
 function windowStatePayload() {
   return {
     maximized: !!(mainWindow && !mainWindow.isDestroyed() && mainWindow.isMaximized()),
-    updateReady: !!releaseUpdater?.readyVersion?.(),
     fullscreen: !!(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFullScreen()),
   };
 }
@@ -965,7 +964,7 @@ ipcMain.handle('app:get-state', (event) => {
 ipcMain.on('window:show-menu', (event,origin) => {
   if (!mainWindow || event.sender !== mainWindow.webContents) return;
   try {
-    buildWindowMenu().popup({window:mainWindow,...(origin==='button'?{x:8,y:36}:{})});
+    buildWindowMenu().popup({window:mainWindow,...(origin==='keyboard'?{x:8,y:36}:{})});
   } catch { /* ignore */ }
 });
 
@@ -1025,11 +1024,13 @@ app.whenReady().then(() => {
   createWindow();
   try {
     releaseUpdater=require('./backend/update-menu').attachUpdater({
-      electron:require('electron'),refresh:sendWindowState,quit:quitApp,
+      // The menu reads update state when opened; there is no persistent
+      // indicator to refresh and no change to background checking/downloads.
+      electron:require('electron'),refresh:()=>{},quit:quitApp,
       disabledForRun:screenshotMode || demoMode,
       prefs:{enabled:windowState.autoUpdate,lastChecked:windowState.lastUpdateCheck},
       save:(enabled,lastChecked)=>{windowState.autoUpdate=enabled; windowState.lastUpdateCheck=lastChecked; saveWindowState();},
-      notify:sendWindowState,
+      notify:()=>{},
     });
   } catch(err) { log('update service unavailable',err.message); }
 

@@ -11,7 +11,7 @@ test('minimize keeps the player, X exits the process and saves state; no tray re
    ...(headless?['--ozone-platform=headless','--disable-gpu']:[])]});
  const proc=app.process();
  try {
-  const page=await app.firstWindow();await page.waitForSelector('#windowMenu');
+  const page=await app.firstWindow();await page.waitForSelector('#lyricsLayer .txt.base');
   const status=await app.evaluate(async({BrowserWindow})=>{
     const w=BrowserWindow.getAllWindows()[0];w.minimize();await new Promise(r=>setTimeout(r,150));
     const actuallyMinimized=w.isMinimized();const exists=!w.isDestroyed()&&BrowserWindow.getAllWindows().length===1;

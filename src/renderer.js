@@ -1277,7 +1277,7 @@
   function onCoverPointerDown(event) {
     if (event.button !== 0 || event.isPrimary === false) return;
     if (event.pointerType && event.pointerType !== 'mouse') return;
-    if (event.target?.closest?.('.window-drag, #windowMenu')) return;
+    if (event.target?.closest?.('.window-drag')) return;
     if (ui.coverPress) finishCoverPress();
     ui.suppressCoverClick = false;
     const image = coverImgs[ui.coverIndex];
@@ -1722,13 +1722,6 @@
     const fullscreen = !!(state && state.fullscreen);
     document.body.classList.toggle('is-maximized', maximized);
     document.body.classList.toggle('is-fullscreen', fullscreen);
-    const menu=$('windowMenu');
-    if(menu) {
-      const ready=!!state?.updateReady;
-      menu.toggleAttribute('data-update-ready',ready);
-      menu.setAttribute('aria-label',ready ? '菜单：更新已就绪' : '菜单：设置与更新');
-      menu.title=ready ? '更新已就绪 (Alt+M)' : '设置与更新 (Alt+M)';
-    }
   }
 
   function wireIpc() {
@@ -1774,16 +1767,13 @@
       if (document.hidden) finishCoverPress();
       else if (ui.bootstrapped) requestCurrentState();
     });
-    const menu=$('windowMenu');
-    function openMenu(){ window.lyricWindow?.showWindowMenu?.('button'); }
-    if(menu) {
-      menu.addEventListener('pointerdown',e=>e.stopPropagation());
-      menu.addEventListener('click',e=>{e.stopPropagation();openMenu();});
-      menu.addEventListener('dblclick',e=>e.stopPropagation());
-    }
-    document.addEventListener('keydown',e=>{
-      if(e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && e.code==='KeyM') {
-        e.preventDefault(); if(!e.repeat) openMenu();
+    document.addEventListener('keydown', (event) => {
+      if (event.altKey && !event.ctrlKey && !event.shiftKey && !event.metaKey && event.code === 'KeyM') {
+        event.preventDefault();
+        if (!event.repeat) {
+          finishCoverPress();
+          window.lyricWindow?.showWindowMenu?.('keyboard');
+        }
       }
     });
     appEl.addEventListener('pointerdown', onCoverPointerDown);

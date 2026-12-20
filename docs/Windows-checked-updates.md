@@ -1,6 +1,6 @@
 # 浮词 Windows 更新
 
-**以后从窗内左上角菜单点「更新已就绪 → 安装并重启」就行。** 浮词检查自己的 [GitHub 正式发行页](https://github.com/wadsxafc/lyrics-flowing/releases/latest)，不搜索下载站。0 个令牌、0 个账号。播放、歌词、设置、文件名都不会随检查上传。
+**以后右键浮词画面或按 Alt+M，再选择「更新已就绪 → 安装并重启」。** 浮词检查自己的 [GitHub 正式发行页](https://github.com/wadsxafc/lyrics-flowing/releases/latest)，不搜索下载站。0 个令牌、0 个账号。播放、歌词、设置、文件名都不会随检查上传。
 
 ## 第一次怎么走
 

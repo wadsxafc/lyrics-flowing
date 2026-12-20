@@ -20,6 +20,6 @@ contextBridge.exposeInMainWorld('lyricWindow', {
   toggleLayout: () => ipcRenderer.send('layout:toggle'),
   // Remember the user's chosen crop position for this album artwork.
   setCoverPan: (key, x, y) => ipcRenderer.send('cover-pan:set', { key, x, y }),
-  // Right-clicking the lyric window offers the same menu as its visible settings button.
-  showWindowMenu: origin => ipcRenderer.send('window:show-menu',origin==='button'?'button':'cursor'),
+  // Right-clicking the lyric window and Alt+M open the same native menu.
+  showWindowMenu: origin => ipcRenderer.send('window:show-menu',origin==='keyboard'?'keyboard':'cursor'),
 });
