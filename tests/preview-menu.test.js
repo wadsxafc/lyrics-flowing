@@ -33,8 +33,11 @@ test('Preview projects just the action for each stage and one safe handoff fallb
   assert.deepEqual(labels(view('error',{error:'连接 GitHub 超时。'})),['连接 GitHub 超时。','检查更新']);
 });
 
-test('installed Preview menu really checks, verifies, waits for user and copies only its folder on failure',async t=>{
-  const current=preview.artifact(3),next=preview.artifact(4),commit='a'.repeat(40);
+for(const revision of [3,4]) test(`installed Preview ${revision} shows the current number and handles only the next update`,async t=>{
+  const current=preview.artifact(revision),next=preview.artifact(revision+1),commit='a'.repeat(40);
+  assert.equal(next.tag,`v1.0.15-preview.${revision+1}`);
+  assert.equal(next.name,`FloatingLyrics-1.0.15-Preview${revision+1}-win64-Setup.exe`);
+  assert.equal(current.version,`1.0.${revision+14}`);
   const local=await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()),'fici-preview-menu-'));
   const home=path.join(local,'Programs','FloatingLyrics-Preview'), exe=path.join(home,'engine','FloatingLyrics.exe');
   const platform=Object.getOwnPropertyDescriptor(process,'platform'),arch=Object.getOwnPropertyDescriptor(process,'arch');
@@ -71,7 +74,7 @@ test('installed Preview menu really checks, verifies, waits for user and copies 
     for(let i=0;i<160;i++){if(check())return;await new Promise(r=>setTimeout(r,10));}
     assert.fail('expected update state was not reached');
   }
-  assert.deepEqual(labels(api.item()),['当前 预览 3','检查更新','更新设置']);
+  assert.deepEqual(labels(api.item()),[`当前 预览 ${revision}`,'检查更新','更新设置']);
   menu().at(-1).submenu[0].click({checked:false});assert.equal(saved.at(-1)[0],false);
   assert.match(menu().at(-1).label,/已关闭/);choose('检查更新');
   await until(()=>menu()[0].label==='安装更新');assert.deepEqual(requests,[next.api,next.url]);assert.deepEqual(opens,[]);

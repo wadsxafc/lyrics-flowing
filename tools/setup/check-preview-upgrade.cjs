@@ -19,11 +19,17 @@ async function check(directory) {
   assert.deepEqual(preview.nextArtifact(target.version),preview.artifact(target.revision+1));
   assert.equal(receipt.sourceRepository,ORIGIN);
   assert.equal(receipt.channel,target.channel);
+  assert.equal(receipt.version,'1.0.15');
+  assert.equal(receipt.prerelease,true);
+  assert.equal(receipt.updaterEligible,true);
+  assert.equal(receipt.stableUpdaterEligible,false);
   assert.equal(receipt.previewTag,target.tag);
   assert.equal(receipt.previewInstallVersion,target.version);
   assert.equal(receipt.installer,target.name);
   assert.equal(receipt.profileDirectory,'%LOCALAPPDATA%\\FloatingLyrics-Preview');
   assert.equal(receipt.installationDirectory,'%LOCALAPPDATA%\\Programs\\FloatingLyrics-Preview');
+  assert.equal((await fs.readFile(path.join(directory,'preview-sha256.txt'),'ascii')).trim(),
+    receipt.setupSHA256+' *'+target.name);
   const exe=path.join(directory,target.name);
   const asset={name:target.name,state:'uploaded',browser_download_url:target.url,
     size:receipt.installerBytes,digest:'sha256:'+receipt.setupSHA256};

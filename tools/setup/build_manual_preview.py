@@ -12,7 +12,7 @@ import tempfile
 import build_setup as nsis
 
 CHANNEL = "manual-preview"
-PREVIEW_REVISION = 3
+PREVIEW_REVISION = 4
 INSTALL_VERSION = f"1.0.{14+PREVIEW_REVISION}"
 TAG = f"v{nsis.VERSION}-preview.{PREVIEW_REVISION}"
 SETUP = f"FloatingLyrics-{nsis.VERSION}-Preview{PREVIEW_REVISION}-win64-Setup.exe"
