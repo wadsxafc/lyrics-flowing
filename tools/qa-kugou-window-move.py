@@ -1,5 +1,6 @@
 """Reproducible KuGou window movement; only generated pixels and stub Win32."""
 import ctypes
+import io
 import json
 from pathlib import Path
 import runpy
@@ -7,6 +8,8 @@ import struct
 import tempfile
 import time
 from unittest.mock import patch
+
+from PIL import Image
 
 fixtures = runpy.run_path(str(Path(__file__).with_name("qa-dual-ocr-worker.py")))
 ocr, Fixture, await_, token = (fixtures[n] for n in ("ocr", "Fixture", "await_", "token"))
@@ -23,7 +26,10 @@ class Native:
         self.occluder = None
         self.print_ok = True
         self.change_during_capture = None
+        self.change_during_bitblt = None
         self.copies = []
+        self.clear = None
+        self.region = None
         self.lines = None
 
     def IsWindowVisible(self, hwnd):
@@ -74,6 +80,8 @@ class Native:
         if self.change_during_capture:
             move, self.change_during_capture = self.change_during_capture, None
             move()
+        if self.print_ok:
+            self.clear = self.region = None
         return self.print_ok
 
     def CreateCompatibleDC(self, dc):
@@ -88,13 +96,33 @@ class Native:
     def SelectObject(self, *_):
         return 80
 
-    def BitBlt(self, _dest, x, y, w, h, dc, sx, sy, _rop):
-        assert dc == 30 and x == sx == 0 and y == sy
-        self.copies.append(("bitblt", w, h, y))
+    def PatBlt(self, dc, x, y, w, h, rop):
+        assert dc == 36 and rop == 0x42
+        self.clear = (x,y,w,h)
+        self.copies.append(("black",x,y,w,h))
         return True
 
-    def GetDIBits(self, _mem, _bitmap, _first, h, buffer, _info, _format):
+    def BitBlt(self, _dest, x, y, w, h, dc, sx, sy, rop):
+        assert dc == 30 and x == sx and y == sy and rop == 0x00cc0020
+        self.copies.append(("bitblt", x, y, w, h))
+        self.region = (x,y,w,h)
+        if self.change_during_bitblt:
+            move, self.change_during_bitblt = self.change_during_bitblt, None
+            move()
+        return True
+
+    def GetDIBits(self, _mem, _bitmap, _first, h, buffer, info, _format):
+        width = info._obj.bmiHeader.biWidth
+        stride = (width*3 + 3) & ~3
         ctypes.memset(buffer, 19, len(buffer))
+        def paint(rect, shade):
+            x,y,w,h = rect
+            for row in range(y,y+h):
+                ctypes.memset(ctypes.addressof(buffer)+row*stride+x*3,shade,w*3)
+        if self.clear:
+            paint(self.clear,0)
+        if self.region:
+            paint(self.region,77)
         return self.lines if self.lines is not None else h
 
     def DeleteObject(self, *_):
@@ -145,7 +173,55 @@ def native_checks():
         win.occluder=None
         info={}
         ocr.capture_bottom_bmp(1,info)
-        assert info["captureMethod"]=="bitblt" and win.copies[-1]==("bitblt",880,120,625)
+        assert info["captureMethod"]=="bitblt" and win.copies[-1]==("bitblt",0,625,880,120)
+        original = win.rect
+        # A maximized HWND can extend 8 px outside every monitor edge even
+        # though Windows still renders the clock normally. P3/P4 failed before
+        # calling BitBlt; the earlier .13/.14 allowed a much wider capture.
+        win.rect=(-8,-8,1928,1088)
+        info={}
+        bitmap=ocr.capture_bottom_bmp(1,info)
+        assert info["captureMethod"]=="bitblt"
+        assert win.copies[-2:]==[("black",0,920,1936,176),("bitblt",8,920,1920,168)]
+        with Image.open(io.BytesIO(bitmap)) as painted:
+            assert painted.size==(1936,176)
+            assert painted.getpixel((7,50))==(0,0,0)
+            assert painted.getpixel((8,50))==(77,77,77)
+            assert painted.getpixel((1927,50))==(77,77,77)
+            assert painted.getpixel((1928,50))==(0,0,0)
+            assert painted.getpixel((100,167))==(77,77,77)
+            assert painted.getpixel((100,168))==(0,0,0)
+        # Only one display's visible intersection is sampled. Restoring the
+        # position on the same display must not shift bitmap-local OCR.
+        win.rect=(-130,180,750,925)
+        ocr.capture_bottom_bmp(1)
+        assert win.copies[-1]==("bitblt",130,625,750,120)
+        win.occluder=(0,820,25,865)
+        failure(lambda:ocr.capture_bottom_bmp(1),"kugou-window-band-not-visible")
+        win.occluder=None
+        win.change_during_bitblt=lambda:setattr(win,"rect",(-128,180,752,925))
+        failure(lambda:ocr.capture_bottom_bmp(1),"kugou-window-band-not-visible")
+        win.rect=(-8,-8,1928,1500) # player bar is entirely below the monitor
+        before=len(win.copies)
+        failure(lambda:ocr.capture_bottom_bmp(1),"kugou-window-band-not-visible")
+        assert not any(row[0]=="bitblt" for row in win.copies[before:])
+        win.rect=original
+        class DwmBounds:
+            def DwmGetWindowAttribute(self, hwnd, flag, target, size):
+                assert hwnd==1
+                if flag==14:  # DWMWA_CLOAKED
+                    assert size==ctypes.sizeof(target._obj)
+                    target._obj.value=0
+                elif flag==9:  # DWMWA_EXTENDED_FRAME_BOUNDS
+                    rect=target._obj
+                    rect.left, rect.top, rect.right, rect.bottom=(78,105,942,837)
+                else:
+                    raise AssertionError(flag)
+                return 0
+        with patch.object(ocr,'DWM',DwmBounds()):
+            ocr.capture_bottom_bmp(1)
+            assert win.copies[-1]==("bitblt",8,625,864,112)
+        win.clear = None
         win.lines=20
         failure(lambda:ocr.capture_bottom_bmp(1),"GetDIBits returned an incomplete surface")
         win.minimized=True
@@ -159,6 +235,9 @@ def native_checks():
     return {"negative_origin_translation":"same ROI", "moved_during_copy":"discard",
             "equal_scale_monitor_change":"discard", "dpi_changed":"discard", "reused_hwnd":"discard",
             "occluded_bitblt":"never called", "valid_window_bitblt":"bottom band only",
+            "maximized_overhang":"only visible intersection; unused pixels black",
+            "partly_across_monitor":"bitmap origin preserved; mid-copy move discarded",
+            "dwm_visible_bounds":"invisible resize border masked",
             "partial_copy":"discard", "minimized_or_offscreen":"no pixels"}
 
 

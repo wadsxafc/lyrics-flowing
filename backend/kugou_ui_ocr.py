@@ -200,6 +200,8 @@ GDI32.BitBlt.argtypes = [
     wintypes.DWORD,
 ]
 GDI32.BitBlt.restype = wintypes.BOOL
+GDI32.PatBlt.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.DWORD]
+GDI32.PatBlt.restype = wintypes.BOOL
 
 
 def _window_text(hwnd):
@@ -308,37 +310,43 @@ def _player_band_top(height):
     return max(0, min(height - 1, int(height * 0.84)))
 
 
-def _bitblt_band_is_visible(surface, top):
-    """A real window DC is the only fallback, and only its exposed player bar.
+def _visible_bitblt_region(surface, top):
+    """Return only the unobscured, on-monitor part of KuGou's player bar.
 
-    Other windows' geometry is checked, never their pixels or text. Refuse
-    occlusion and a band straddling monitor boundaries instead of sampling
-    unrelated screen pixels. Prefer PrintWindow (window only) everywhere else.
+    GetWindowRect can include invisible borders outside the display even for
+    a normal maximized window. Clip rather than reject that whole player bar.
+    Use the window's own DC; inspect other windows' geometry, never pixels.
+    The returned coordinates are local to the original bitmap (exclusive end).
     """
     mon = _MONITORINFO()
     mon.cbSize = ctypes.sizeof(mon)
     if not USER32.GetMonitorInfoW(surface.monitor, ctypes.byref(mon)):
-        return False
-    l, t, r, b = surface.rect
-    t += top
+        return None
+    x0, y0, right, bottom = surface.rect
     ml, mt, mr, mb = _rect_tuple(mon.rcMonitor)
-    if not (ml <= l < r <= mr and mt <= t < b <= mb):
-        return False
+    l, t, r, b = max(x0, ml), max(y0 + top, mt), min(right, mr), min(bottom, mb)
+    if DWM is not None:
+        visible = _RECT()
+        if DWM.DwmGetWindowAttribute(surface.hwnd, 9, ctypes.byref(visible), ctypes.sizeof(visible)) == 0:
+            # DWMWA_EXTENDED_FRAME_BOUNDS excludes invisible resize borders.
+            l, t, r, b = max(l, visible.left), max(t, visible.top), min(r, visible.right), min(b, visible.bottom)
+    if l >= r or t >= b:
+        return None
     above, seen = surface.hwnd, {surface.hwnd}
     for _ in range(96):
         above = USER32.GetWindow(above, 3)  # GW_HWNDPREV; only inspect bounds above us
         if not above:
-            return True
+            return l - x0, t - y0, r - x0, b - y0
         if above in seen:
-            return False
+            return None
         seen.add(above)
         if _window_ready(above):
             rect = _RECT()
             if not USER32.GetWindowRect(above, ctypes.byref(rect)):
-                return False
+                return None
             if rect.left < r and rect.right > l and rect.top < b and rect.bottom > t:
-                return False
-    return False
+                return None
+    return None
 
 
 def _copy_visible(hwnd, call, *args, timing=None):
@@ -392,6 +400,7 @@ def _capture_bottom_bmp(hwnd, info):
         if not old or old == ctypes.c_void_p(-1).value:
             raise OSError("SelectObject failed")
         selected = True
+        bitblt_region = None
         ok, capture_start, capture_end = _copy_visible(hwnd, USER32.PrintWindow, hwnd, mem_dc, 2, timing=info)
         if not ok:
             ok, capture_start, capture_end = _copy_visible(hwnd, USER32.PrintWindow, hwnd, mem_dc, 0, timing=info)
@@ -402,11 +411,19 @@ def _capture_bottom_bmp(hwnd, info):
             # example when this app is started from a low-integrity sandbox
             # while KuGou runs at medium integrity).  The already-rendered
             # window surface is still readable with a GDI BitBlt.
-            if _window_surface(hwnd) != surface or not _bitblt_band_is_visible(surface, top):
+            if _window_surface(hwnd) == surface:
+                bitblt_region = _visible_bitblt_region(surface, top)
+            if bitblt_region is None:
                 raise RuntimeError("kugou-window-band-not-visible")
+            l, t, r, b = bitblt_region
+            if bitblt_region != (0, top, width, height):
+                # Clear off-monitor/transparent pixels left by a failed
+                # PrintWindow. Keep the usual BMP origin so OCR ROI stays valid.
+                if not GDI32.PatBlt(mem_dc, 0, top, width, height - top, 0x00000042):  # BLACKNESS
+                    raise OSError("could not clear uncovered parts of the player band")
             ok, capture_start, capture_end = _copy_visible(
-                hwnd, GDI32.BitBlt, mem_dc, 0, top, width, height - top,
-                window_dc, 0, top, 0x00CC0020, timing=info,
+                hwnd, GDI32.BitBlt, mem_dc, l, t, r - l, b - t,
+                window_dc, l, t, 0x00CC0020, timing=info,
             )
             if not ok:
                 raise OSError("PrintWindow and BitBlt failed")
@@ -429,7 +446,7 @@ def _capture_bottom_bmp(hwnd, info):
         after = _window_surface(hwnd)
         if not after or after.geometry != surface.geometry or _class_name(hwnd) != "kugou_ui":
             raise RuntimeError("kugou-window-geometry-changed")
-        if capture_method == "bitblt" and (after != surface or not _bitblt_band_is_visible(surface, top)):
+        if bitblt_region is not None and (after != surface or _visible_bitblt_region(after, top) != bitblt_region):
             raise RuntimeError("kugou-window-band-not-visible")
         if info is not None:
             info["captureMethod"] = capture_method
