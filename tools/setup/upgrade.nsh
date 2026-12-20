@@ -3,6 +3,8 @@
 ; by upgrade, and a prior uninstaller (which may have been replaced) is never executed.
 !include "WordFunc.nsh"
 !include "FileFunc.nsh"
+!include "StrFunc.nsh"
+${StrStr}
 !define FAMILY "wadsxafc/lyrics-flowing/windows-x64"
 Var Mode
 Var OldVersion
@@ -14,6 +16,9 @@ Var SetupMutex
 Var WaitCount
 Var OriginalFamily
 Var OriginalSource
+Var UpdateToken
+Var UpdatePath
+Var UpdateWait
 
 !macro RegularFile p fail
   System::Call 'kernel32::GetFileAttributesW(w "${p}") i.r0'
@@ -73,6 +78,97 @@ Function IdentifyPrevious
   Pop $R6
 FunctionEnd
 
+
+; App consent precedes this optional mode. /S hides only Floating Lyrics'
+; wizard; the runner still opened the Internet-marked file via Windows Shell.
+; The local grant authorizes releasing the running program's lock, not
+; bypassing Windows UI or program receipt checks.
+Function ReadAppHandoff
+  StrCpy $UpdateToken ""
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} "$0" "/FiciUpdate=" $UpdateToken
+  IfErrors none
+  StrLen $0 $UpdateToken
+  StrCmp $0 32 0 rejected
+  StrCpy $1 0
+  tokenLoop:
+    StrCpy $2 $UpdateToken 1 $1
+    ${StrStr} $3 "0123456789abcdef" $2
+    StrCmp $3 "" rejected
+    IntOp $1 $1 + 1
+    IntCmp $1 32 tokenGood tokenLoop rejected
+  tokenGood:
+  IfSilent 0 rejected
+  StrCpy $UpdatePath "$EXEDIR\handoff-$UpdateToken"
+  !insertmacro RequirePlainDirectory "$EXEDIR" rejected
+  !insertmacro RequirePlainDirectory "$UpdatePath" rejected
+  !insertmacro RegularFile "$UpdatePath\request.ini" rejected
+  ReadINIStr $0 "$UpdatePath\request.ini" "Handoff" "Format"
+  StrCmp $0 "fici-stable-update-1" 0 rejected
+  ReadINIStr $0 "$UpdatePath\request.ini" "Handoff" "Token"
+  StrCmp $0 $UpdateToken 0 rejected
+  ReadINIStr $0 "$UpdatePath\request.ini" "Handoff" "TargetVersion"
+  StrCmp $0 "${VERSION}" 0 rejected
+  ReadINIStr $0 "$UpdatePath\request.ini" "Handoff" "TargetSHA256"
+  StrLen $1 $0
+  StrCmp $1 64 0 rejected
+  StrCmp "$EXEDIR" "$LOCALAPPDATA\FloatingLyrics-UpdateCache\v${VERSION}-$0" 0 rejected
+  StrCmp "$EXEFILE" "FloatingLyrics-${VERSION}-win64-Setup.exe" 0 rejected
+  IfFileExists "$UpdatePath\proceed.ini" rejected
+  IfFileExists "$UpdatePath\ready.ini" rejected
+  IfFileExists "$UpdatePath\ready-tmp.ini" rejected
+  Return
+  none:
+  StrCpy $UpdateToken ""
+  ClearErrors
+  Return
+  rejected:
+  SetErrorLevel 87
+  Abort
+FunctionEnd
+
+Function WaitForAppGrant
+  StrCmp $UpdateToken "" leave
+  !insertmacro RequirePlainDirectory "$UpdatePath" refused
+  !insertmacro RegularFile "$UpdatePath\request.ini" refused
+  ReadINIStr $0 "$UpdatePath\request.ini" "Handoff" "OldCommit"
+  StrCmp $0 $OldCommit 0 refused
+  ReadINIStr $0 "$UpdatePath\request.ini" "Handoff" "OldVersion"
+  StrCmp $0 $OldVersion 0 refused
+  IfFileExists "$UpdatePath\proceed.ini" refused
+  IfFileExists "$UpdatePath\ready.ini" refused
+  IfFileExists "$UpdatePath\ready-tmp.ini" refused
+  ClearErrors
+  WriteINIStr "$UpdatePath\ready-tmp.ini" "Handoff" "Token" "$UpdateToken"
+  IfErrors refused
+  WriteINIStr "$UpdatePath\ready-tmp.ini" "Handoff" "TargetVersion" "${VERSION}"
+  IfErrors refused
+  WriteINIStr "$UpdatePath\ready-tmp.ini" "Handoff" "TargetCommit" "${REV}"
+  IfErrors refused
+  Rename "$UpdatePath\ready-tmp.ini" "$UpdatePath\ready.ini"
+  IfErrors refused
+  StrCpy $UpdateWait 0
+  untilGrant:
+    IfFileExists "$UpdatePath\proceed.ini" inspectGrant
+    IntOp $UpdateWait $UpdateWait + 1
+    IntCmp $UpdateWait 175 refused shortWait refused
+  shortWait:
+    Sleep 200
+    Goto untilGrant
+  inspectGrant:
+    !insertmacro RegularFile "$UpdatePath\proceed.ini" refused
+    ReadINIStr $0 "$UpdatePath\proceed.ini" "Handoff" "Token"
+    StrCmp $0 $UpdateToken 0 refused
+    ReadINIStr $0 "$UpdatePath\proceed.ini" "Handoff" "TargetCommit"
+    StrCmp $0 "${REV}" 0 refused
+  leave:
+    ClearErrors
+    Return
+  refused:
+    SetErrors
+FunctionEnd
+
 Function .onInit
   SetShellVarContext current
   StrCpy $INSTDIR "${APPROOT}"
@@ -84,6 +180,7 @@ Function .onInit
     Abort
   ${EndIf}
   StrCmp "$LOCALAPPDATA" "" unsafe
+  Call ReadAppHandoff
   !insertmacro RequirePlainDirectory "$LOCALAPPDATA" unsafe
   !insertmacro RequirePlainDirectory "$LOCALAPPDATA\Programs" unsafe
   !insertmacro RequirePlainDirectory "$INSTDIR" unsafe
@@ -180,29 +277,35 @@ FunctionEnd
 Function WaitForOld
   StrCpy $WaitCount 0
   again:
-  System::Call 'kernel32::OpenMutexW(i 0x100000,i 0,w "Local\FiciFloatingLyrics_InstalledSession")p.r3'
+  System::Call 'kernel32::OpenMutexW(i 0x100000, i 0, w "Local\FiciFloatingLyrics_InstalledSession")p.r3'
   ${If} $3 != 0
     System::Call 'kernel32::CloseHandle(p r3)'
-    IntOp $WaitCount $WaitCount + 1
-    IntCmp $WaitCount 35 ask againSoon ask
-    againSoon:
-    Sleep 200
-    Goto again
-    ask:
-    MessageBox MB_RETRYCANCEL|MB_DEFBUTTON2|MB_ICONEXCLAMATION "浮词还在运行。请在浮词窗口内右键选择“退出浮词”，再点“重试”。安装器不会强行结束程序。" /SD IDCANCEL IDRETRY retry
-    Goto busy
-    retry:
-    StrCpy $WaitCount 0
-    Goto again
+    Goto waiting
   ${EndIf}
-  ; Handles direct engine starts that don't hold the wrapper mutex.
+  ; A direct engine start has no wrapper mutex. Allow its exact EXE lock
+  ; time to release after the real staged cutover, too.
   IfFileExists "${APPROOT}\engine\FloatingLyrics.exe" 0 done
   System::Call 'kernel32::CreateFileW(w "${APPROOT}\engine\FloatingLyrics.exe",i 0x40000000,i 0,p 0,i 3,i 128,p 0)p.r3'
-  StrCmp $3 -1 busy
+  StrCmp $3 -1 waiting
   System::Call 'kernel32::CloseHandle(p r3)'
-  done: ClearErrors
-  Return
-  busy: SetErrors
+  done:
+    ClearErrors
+    Return
+  waiting:
+    IntOp $WaitCount $WaitCount + 1
+    IntCmp $WaitCount 35 ask againSoon ask
+  againSoon:
+    Sleep 200
+    Goto again
+  ask:
+    StrCmp $UpdateToken "" 0 busy
+    MessageBox MB_RETRYCANCEL|MB_DEFBUTTON2|MB_ICONEXCLAMATION "浮词还在运行。请在浮词窗口内右键选择“退出浮词”，再点“重试”。安装器不会强行结束程序。" /SD IDCANCEL IDRETRY retry
+    Goto busy
+  retry:
+    StrCpy $WaitCount 0
+    Goto again
+  busy:
+    SetErrors
 FunctionEnd
 
 ; Remove only enumerated files from a staging directory created by this process.
@@ -232,6 +335,9 @@ FunctionEnd
 Section "浮词" MainSection
   SetShellVarContext current
   StrCpy $INSTDIR "${APPROOT}"
+  ${If} $UpdateToken != ""
+    StrCmp $Mode "upgrade" 0 failed
+  ${EndIf}
   ClearErrors
   CreateDirectory "$LOCALAPPDATA\Programs"
   IfErrors failed
@@ -270,6 +376,8 @@ Section "浮词" MainSection
       Push "$INSTDIR"
       Call IdentifyPrevious
       StrCmp $R7 "yes" 0 failed
+      Call WaitForAppGrant
+      IfErrors failed
       Call WaitForOld
       IfErrors busy
     ${EndIf}

@@ -4,6 +4,9 @@ const fs=require('node:fs');
 const {Readable}=require('node:stream');
 const {ORIGIN,RELEASES,Updater,managedInstall,INTERVAL}=require('./verified-update');
 const previewPolicy=require('./preview-update');
+const {stablePrompt}=require('./stable-update-prompt');
+const {stableInstaller,pruneStaleRuns}=require('./stable-installer');
+const LAUNCH_FRESHNESS=45_000;
 
 // Use Chromium's ordinary system proxy and certificate validation, without using the
 // browsing session/cookies. We create each request ourselves so the OS transport cannot
@@ -76,7 +79,7 @@ function previewMenu(updater, current, install, asking=false) {
   return {label:'版本与更新',submenu};
 }
 
-function attachUpdater({electron,refresh,notify,quit,prefs,save,disabledForRun=false}) {
+function attachUpdater({electron,refresh,notify,quit,prefs,save,disabledForRun=false,formalInApp=false,visible,saveDismissed,log}) {
   const {app,shell,clipboard,dialog,net,session}=electron;
   const appVersion=app.getVersion(),exe=app.getPath('exe'),local=process.env.LOCALAPPDATA;
   const id=readIdentity(exe);
@@ -86,16 +89,23 @@ function attachUpdater({electron,refresh,notify,quit,prefs,save,disabledForRun=f
   const current=preview?preview.version:appVersion;
   const installed=!!preview||(!disabledForRun&&managedInstall(process.platform,process.arch,app.isPackaged,exe,local,id.commit,id.expected,id.marker));
   const label=version=>preview?'预览 '+previewPolicy.forVersion(version)?.revision:version;
+  const formal=!!(formalInApp&&installed&&!preview);
+  const installDriver=formal?stableInstaller({exe,local,commit:id.commit,current,log}):null;
   const updater=new Updater({current,installed,previewChannel:!!preview,
     get:installed?chromeGet(net,session.fromPartition(preview?'floating-lyrics-preview-updates':'floating-lyrics-official-updates',{cache:false})):undefined,
     cache:local?path.join(local,preview?'FloatingLyrics-PreviewUpdateCache':'FloatingLyrics-UpdateCache'):null,
     open:p=>shell.openPath(p),reveal:p=>shell.showItemInFolder(p),copyFolder:p=>clipboard.writeText(p),
-    quit,enabled:prefs.enabled,lastChecked:prefs.lastChecked,save});
+    quit,installDriver,enabled:prefs.enabled,lastChecked:prefs.lastChecked,save});
   const timers=[];let notice='',asking=false;
+  // Preview keeps its independent revision/channel/UI. The installed formal
+  // application opts into the same single-control UI on each actual launch.
+  const prompt=formal?stablePrompt({updater,show:options=>dialog.showMessageBox(options),
+    dismissed:prefs.dismissed,visible,saveDismissed,log}):null;
   updater.on('state',s=>{refresh();if(s.phase==='ready'&&s.latest!==notice){notice=s.latest;notify(s.latest);}});
   if(installed){
-    timers.push(setTimeout(()=>updater.startup(),20000));
+    timers.push(setTimeout(()=>updater.startup(formal?LAUNCH_FRESHNESS:INTERVAL),formal?650:20000));
     if(!preview)timers.push(setTimeout(()=>require('./program-backups').pruneProgramBackups({programs:path.join(local,'Programs'),current}).catch(()=>{}),150000));
+    if(formal)timers.push(setTimeout(()=>pruneStaleRuns(path.join(local,'FloatingLyrics-UpdateCache')).catch(()=>{}),45_000));
     timers.push(setInterval(()=>updater.tick(),INTERVAL));
     for(const t of timers)t.unref?.();
   }
@@ -114,10 +124,13 @@ function attachUpdater({electron,refresh,notify,quit,prefs,save,disabledForRun=f
     } finally {asking=false;}
   }
   return {
-    dispose(){for(const t of timers)clearTimeout(t);updater.stop();},
+    dispose(){for(const t of timers)clearTimeout(t);prompt?.dispose();updater.stop();},
+    showReady(){return prompt?.showReady();},
     readyVersion(){return updater.canInstall && updater.state.phase==='ready' ? label(updater.ready.release.version) : null;},
     item(){
       if(preview)return previewMenu(updater,label(current),restart,asking);
+      if(prompt)return prompt.item();
+      if(formalInApp&&!installed)return null;
       const s=updater.state;const labels={idle:'尚未检查',checking:'正在检查…',current:preview?'暂无下一版预览':'已是最新正式版',ahead:'本机版本更新，不会降级',downloading:'正在下载 '+s.percent+'%',ready:'已下载并校验',error:s.error,launching:'正在打开 Windows 安装器…',
         'shell-error':'Windows 未打开安装包 · 浮词仍在运行',
         'shell-pending':'Windows 暂未确认打开 · 请先查看系统提示',
@@ -141,4 +154,4 @@ function attachUpdater({electron,refresh,notify,quit,prefs,save,disabledForRun=f
     }
   };
 }
-module.exports={chromeGet,readIdentity,attachUpdater,previewMenu};
+module.exports={chromeGet,readIdentity,attachUpdater,previewMenu,LAUNCH_FRESHNESS};

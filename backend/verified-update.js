@@ -153,8 +153,8 @@ function managedInstall(platform, arch, packaged, exe, local, commit, expected, 
 }
 
 class Updater extends EventEmitter {
-  constructor({current, installed, get, cache, mark=internetMark, open, reveal, copyFolder, quit, handoffMs=18000, now=Date.now, enabled=true,lastChecked=0, save=()=>{},previewChannel=false}) {
-    super();Object.assign(this,{current,installed,get,cache,mark,open,revealFile:reveal,copyFolder,quit,handoffMs,now,enabled,lastChecked,save,previewChannel});
+  constructor({current, installed, get, cache, mark=internetMark, open, reveal, copyFolder, quit, installDriver=null, handoffMs=18000, now=Date.now, enabled=true,lastChecked=0, save=()=>{},previewChannel=false}) {
+    super();Object.assign(this,{current,installed,get,cache,mark,open,revealFile:reveal,copyFolder,quit,installDriver,handoffMs,now,enabled,lastChecked,save,previewChannel});
     this.state={phase:'idle',latest:'',percent:0};this.job=null;this.ready=null;this.ctrl=null;this.installing=false;this.handoff=null;this.stopped=false;
   }
   stateTo(phase,fields={}){this.state={...this.state,phase,error:'',folderCopied:false,...fields};this.emit('state',this.state);}
@@ -162,9 +162,9 @@ class Updater extends EventEmitter {
     for(const entry of await listOwned(this.cache,plainDir,this.previewChannel))
       if(entry.dir!==keep) await discard(this.cache,entry,plainDir).catch(()=>{});
   }
-  async startup(){
+  async startup(freshness=INTERVAL){
     if(!this.installed||!this.enabled||this.job||this.installing||this.handoff||this.stopped)return;
-    if(!this.lastChecked||this.lastChecked>this.now()||this.now()-this.lastChecked>=INTERVAL)return this.tick();
+    if(!this.lastChecked||this.lastChecked>this.now()||this.now()-this.lastChecked>=freshness)return this.check({auto:true});
     try {
       const entries=(await listOwned(this.cache,plainDir,this.previewChannel)).sort((a,b)=>compare(b.release.version,a.release.version));
       const next=this.previewChannel?preview.nextArtifact(this.current):null;
@@ -239,6 +239,26 @@ class Updater extends EventEmitter {
       if(this.stopped)return false;
       const attempt={};this.handoff=attempt;
       this.stateTo('launching');
+      if(this.installDriver) {
+        let granted=false;
+        try {
+          await this.installDriver(ready,{
+            state:(phase)=>{if(!this.stopped&&this.handoff===attempt&&!granted)this.stateTo(phase);},
+            releaseLock:(writeGrant)=>{
+              if(this.stopped||this.handoff!==attempt||granted)return false;
+              writeGrant(); // The verified Setup has already prepared its candidate.
+              granted=true;
+              this.quit();
+              return true;
+            },
+          });
+        } catch {/* A missing/untrusted runner must not close the current app. */}
+        if(!granted&&this.handoff===attempt){
+          this.handoff=null;
+          if(!this.stopped)this.stateTo('shell-error');
+        }
+        return granted;
+      }
       let timer;
       const settled=Promise.resolve().then(()=>this.stopped?undefined:this.open(ready.target)).then(value=>value==='',()=>false);
       const result=await Promise.race([settled,new Promise(resolve=>{timer=setTimeout(()=>resolve(null),this.handoffMs);})]);

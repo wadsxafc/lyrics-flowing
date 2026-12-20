@@ -73,7 +73,7 @@ let windowState = {
   bounds: null,
   maximized: false,
   alwaysOnTop: false,
-  autoUpdate: true, lastUpdateCheck: 0,
+  autoUpdate: true, lastUpdateCheck: 0, dismissedUpdate: '',
   backdrop: 'soft',
   lyricLayout: 'center',
   keepSungHighlight: false,
@@ -291,6 +291,7 @@ function loadWindowState() {
       windowState.alwaysOnTop = !!parsed.alwaysOnTop;
       windowState.autoUpdate = parsed.autoUpdate !== false;
       windowState.lastUpdateCheck = Number.isSafeInteger(parsed.lastUpdateCheck) ? parsed.lastUpdateCheck : 0;
+      windowState.dismissedUpdate = /^\d{1,5}\.\d{1,5}\.\d{1,5}$/.test(parsed.dismissedUpdate||'') ? parsed.dismissedUpdate : '';
       windowState.backdrop = BACKDROP_PRESETS.has(parsed.backdrop) ? parsed.backdrop : 'soft';
       windowState.lyricLayout = LYRIC_LAYOUT_PRESETS.has(parsed.lyricLayout)
         ? parsed.lyricLayout
@@ -920,6 +921,7 @@ function buildWindowMenu() {
   const track = service?.getPlayerState();
   const songKey = track?.songKey || '';
   const advance = songAlignment?.get(songAlignmentKey(track)) || 0;
+  const updateAction=releaseUpdater?.item();
   return Menu.buildFromTemplate([
     { label:'窗口置顶', type:'checkbox', checked:!!windowState.alwaysOnTop,
       click:(item) => setAlwaysOnTop(item.checked) },
@@ -954,7 +956,7 @@ function buildWindowMenu() {
       ],
     }] : []),
     { type:'separator' },
-    ...(releaseUpdater ? [releaseUpdater.item()] : []),
+    ...(updateAction ? [updateAction] : []),
     { label: '退出浮词', click: () => quitApp() },
   ]);
 }
@@ -1039,14 +1041,19 @@ app.whenReady().then(() => {
       // The menu reads update state when opened; there is no persistent
       // indicator to refresh and no change to background checking/downloads.
       electron:require('electron'),refresh:()=>{},quit:quitApp,
-      disabledForRun:screenshotMode || demoMode,
-      prefs:{enabled:windowState.autoUpdate,lastChecked:windowState.lastUpdateCheck},
+      disabledForRun:screenshotMode || demoMode,formalInApp:true,
+      visible:()=>!!mainWindow&&!mainWindow.isDestroyed()&&mainWindow.isVisible()&&!mainWindow.isMinimized(),
+      prefs:{enabled:windowState.autoUpdate,lastChecked:windowState.lastUpdateCheck,dismissed:windowState.dismissedUpdate},
+      saveDismissed:version=>{windowState.dismissedUpdate=version;saveWindowState();},
+      log,
       save:(enabled,lastChecked)=>{windowState.autoUpdate=enabled; windowState.lastUpdateCheck=lastChecked; saveWindowState();},
       notify:()=>{},
     });
   } catch(err) { log('update service unavailable',err.message); }
 
   if (mainWindow && mainWindow.webContents) {
+    mainWindow.on('show',()=>releaseUpdater?.showReady());
+    mainWindow.on('restore',()=>releaseUpdater?.showReady());
     mainWindow.webContents.once('did-finish-load', () => log('renderer ready'));
   }
 }).catch((err) => {
