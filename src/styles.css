@@ -58,8 +58,8 @@ body {
   inset: 0;
   overflow: hidden;
   background: var(--fallback-bg);
-  /* The content area must receive pointer events for the long-press album
-     pan gesture. Native window dragging lives in the transparent top strip. */
+  /* Dragging the content pans the artwork. Native window dragging stays in
+     the transparent top strip, so it never grabs a cover gesture. */
   -webkit-app-region: no-drag;
 }
 

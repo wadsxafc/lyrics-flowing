@@ -8,8 +8,8 @@
   // Start new line motion just before its cue. Word emphasis and paused
   // seeking still use the actual playback timestamp, not this visual lead.
   const LYRIC_ENTRANCE_LEAD_MS = 100;
-  const COVER_PAN_LONG_PRESS_MS = 450;
-  const COVER_PAN_MOVE_TOLERANCE = 6;
+  // Moving this far means a drag, not a click. There is no dwell timer.
+  const COVER_DRAG_THRESHOLD = 4;
   const COVER_PAN_DEFAULT = 50;
 
   const $ = (id) => document.getElementById(id);
@@ -57,6 +57,7 @@
     coverPanY: COVER_PAN_DEFAULT,
     coverPanTouched: false,
     coverPress: null,
+    suppressCoverClick: false,
     paletteToken: 0,
     bootstrapped: false,
     reflowLocked: false,
@@ -1202,37 +1203,68 @@
     return true;
   }
 
-  function coverPanOverflow() {
-    const img = coverImgs[ui.coverIndex];
+  function coverPanOverflow(img) {
     if (!img || !img.naturalWidth || !img.naturalHeight) return { x: 0, y: 0 };
     const boxWidth = img.clientWidth;
     const boxHeight = img.clientHeight;
     if (!boxWidth || !boxHeight) return { x: 0, y: 0 };
-    // .cover-img is inset by 5% on every side. object-fit: cover guarantees
-    // the image fills that larger box; panning only moves within this overflow,
-    // so the visible window can never leave the original picture.
+    // Clamp object-position within the existing object-fit: cover crop. Use
+    // the current visual scale too: the gently zoomed image should still
+    // follow one pointer pixel by one image pixel without a change in zoom.
     const scale = Math.max(boxWidth / img.naturalWidth, boxHeight / img.naturalHeight);
+    const visual = img.getBoundingClientRect();
     return {
-      x: Math.max(0, img.naturalWidth * scale - boxWidth),
-      y: Math.max(0, img.naturalHeight * scale - boxHeight),
+      x: Math.max(0, img.naturalWidth * scale - boxWidth) * (visual.width / boxWidth || 1),
+      y: Math.max(0, img.naturalHeight * scale - boxHeight) * (visual.height / boxHeight || 1),
     };
+  }
+
+  function flushCoverDrag(press = ui.coverPress) {
+    if (!press?.panning || !press.dirty) return;
+    press.dirty = false;
+    const dx = press.lastX - press.startX;
+    const dy = press.lastY - press.startY;
+    const nextX = press.overflow.x > 0 ? clamp(press.startPanX - dx / press.overflow.x * 100, 0, 100) : press.startPanX;
+    const nextY = press.overflow.y > 0 ? clamp(press.startPanY - dy / press.overflow.y * 100, 0, 100) : press.startPanY;
+    if (Math.abs(nextX - ui.coverPanX) > 0.001 || Math.abs(nextY - ui.coverPanY) > 0.001) {
+      ui.coverPanTouched = true;
+      setCoverPan(nextX, nextY);
+    }
+  }
+
+  function updateCoverDrag(press, x, y) {
+    const dx = x - press.startX;
+    const dy = y - press.startY;
+    if (x === press.lastX && y === press.lastY) return press.panning;
+    press.lastX = x;
+    press.lastY = y;
+    if (!press.panning) {
+      if (Math.hypot(dx, dy) < COVER_DRAG_THRESHOLD) return false;
+      press.moved = true;
+      if (!press.overflow) press.overflow = coverPanOverflow(press.image);
+      if (!press.overflow.x && !press.overflow.y) return false;
+      press.panning = true;
+      document.body.classList.add('is-cover-panning');
+      // The threshold event is reflected at the first paint, not at the end
+      // of a long press. Subsequent high-rate events only replace the target.
+      press.dirty = true;
+      flushCoverDrag(press);
+    } else {
+      press.dirty = true;
+    }
+    return true;
   }
 
   function cancelCoverPress() {
     const press = ui.coverPress;
     if (!press) return;
+    flushCoverDrag(press);
     ui.coverPress = null;
-    if (press.timer) {
-      clearTimeout(press.timer);
-      press.timer = 0;
-    }
+    if (press.moved) ui.suppressCoverClick = true;
     document.body.classList.remove('is-cover-panning');
-    if (Number.isFinite(press.pointerId)) {
-      try { appEl.releasePointerCapture(press.pointerId); } catch { /* already released */ }
-    }
-    if (press.panning || press.moved) {
-      ui.ignoreLayoutClickUntil = performance.now() + 400;
-    }
+    try {
+      if (appEl.hasPointerCapture(press.pointerId)) appEl.releasePointerCapture(press.pointerId);
+    } catch { /* already released */ }
   }
 
   function resetCoverPan() {
@@ -1245,14 +1277,14 @@
   function onCoverPointerDown(event) {
     if (event.button !== 0 || event.isPrimary === false) return;
     if (event.pointerType && event.pointerType !== 'mouse') return;
-    if (event.target && event.target.closest && event.target.closest('.window-drag')) return;
-    if (ui.pendingCover || (ui.coverFallback && ui.player?.songKey)) return;
-    if (ui.coverPress) {
-      cancelCoverPress();
-      saveCoverPanToMain();
-    }
+    if (event.target?.closest?.('.window-drag, #windowMenu')) return;
+    if (ui.coverPress) finishCoverPress();
+    ui.suppressCoverClick = false;
+    const image = coverImgs[ui.coverIndex];
+    if (!ui.coverUrl || !image?.naturalWidth || ui.pendingCover || (ui.coverFallback && ui.player?.songKey)) return;
 
-    const press = {
+    ui.coverPress = {
+      image,
       pointerId: event.pointerId,
       startX: event.clientX,
       startY: event.clientY,
@@ -1260,64 +1292,31 @@
       lastY: event.clientY,
       moved: false,
       panning: false,
-      overflow: { x: 0, y: 0 },
+      overflow: null,
       startPanX: ui.coverPanX,
       startPanY: ui.coverPanY,
-      timer: 0,
+      dirty: false,
     };
-    ui.coverPress = press;
     try { appEl.setPointerCapture(event.pointerId); } catch { /* ignore */ }
-
-    press.timer = setTimeout(() => {
-      if (ui.coverPress !== press) return;
-      press.timer = 0;
-      press.panning = true;
-      press.overflow = coverPanOverflow();
-      press.startPanX = ui.coverPanX;
-      press.startPanY = ui.coverPanY;
-      press.startX = press.lastX;
-      press.startY = press.lastY;
-      document.body.classList.add('is-cover-panning');
-    }, COVER_PAN_LONG_PRESS_MS);
   }
 
   function onCoverPointerMove(event) {
     const press = ui.coverPress;
     if (!press || event.pointerId !== press.pointerId) return;
-    press.lastX = event.clientX;
-    press.lastY = event.clientY;
-    const dx = event.clientX - press.startX;
-    const dy = event.clientY - press.startY;
-
-    if (!press.panning) {
-      if (Math.hypot(dx, dy) > COVER_PAN_MOVE_TOLERANCE) {
-        press.moved = true;
-        if (press.timer) {
-          clearTimeout(press.timer);
-          press.timer = 0;
-        }
-      }
+    if (!(event.buttons & 1)) {
+      finishCoverPress(event);
       return;
     }
-
-    event.preventDefault();
-    const nextX =
-      press.overflow.x > 0
-        ? clamp(press.startPanX - (dx / press.overflow.x) * 100, 0, 100)
-        : press.startPanX;
-    const nextY =
-      press.overflow.y > 0
-        ? clamp(press.startPanY - (dy / press.overflow.y) * 100, 0, 100)
-        : press.startPanY;
-    if (Math.abs(nextX - ui.coverPanX) > 0.001 || Math.abs(nextY - ui.coverPanY) > 0.001) {
-      ui.coverPanTouched = true;
-    }
-    setCoverPan(nextX, nextY);
+    if (updateCoverDrag(press, event.clientX, event.clientY)) event.preventDefault();
   }
 
   function finishCoverPress(event) {
     const press = ui.coverPress;
     if (!press || (event && event.pointerId !== press.pointerId)) return;
+    // The final pointer-up may arrive before the next animation frame (or
+    // farther than the last delivered move). Commit that exact final point.
+    // Cancel/lost capture carry no trustworthy final coordinates.
+    if (event?.type === 'pointerup' && event.button === 0) updateCoverDrag(press, event.clientX, event.clientY);
     cancelCoverPress();
     saveCoverPanToMain();
   }
@@ -1424,6 +1423,13 @@
   function switchCoverIdentity(key, pan, preserveCurrentPan) {
     const oldKey = ui.coverKey;
     if (!key || key === oldKey) return;
+    if (preserveCurrentPan && ui.coverPress?.panning) {
+      // Same decoded image: a canonical key arrived from the player. Keep
+      // the in-progress crop and persist once, under the final key, on drop.
+      ui.coverKey = key;
+      return;
+    }
+    cancelCoverPress();
     const oldX = ui.coverPanX;
     const oldY = ui.coverPanY;
     const oldTouched = ui.coverPanTouched;
@@ -1446,6 +1452,7 @@
   }
 
   function hideCover() {
+    cancelCoverPress();
     saveCoverPanToMain();
     ui.coverToken++;
     ui.pendingCover = null;
@@ -1601,6 +1608,7 @@
   // Animation loop and resizing
   // ---------------------------------------------------------------------------
   function frame() {
+    flushCoverDrag();
     // Each frame projects from the latest anchor. The first frame after a
     // pause, background scheduling or seek must not replay the previous delta.
     if (ui.playing && ui.mode === 'ready') syncLyricsToPosition();
@@ -1625,6 +1633,17 @@
   }
 
   function onResize() {
+    const press = ui.coverPress;
+    if (press?.panning) {
+      // Re-anchor after a resize at the current crop; the next pointer move
+      // should not reinterpret past movement using the new overflow.
+      flushCoverDrag(press);
+      press.overflow = coverPanOverflow(press.image);
+      press.startX = press.lastX;
+      press.startY = press.lastY;
+      press.startPanX = ui.coverPanX;
+      press.startPanY = ui.coverPanY;
+    }
     if (resizeTimer) clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
       resizeTimer = null;
@@ -1752,7 +1771,8 @@
       saveCoverPanToMain();
     });
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden && ui.bootstrapped) requestCurrentState();
+      if (document.hidden) finishCoverPress();
+      else if (ui.bootstrapped) requestCurrentState();
     });
     const menu=$('windowMenu');
     function openMenu(){ window.lyricWindow?.showWindowMenu?.('button'); }
@@ -1773,6 +1793,10 @@
     window.addEventListener('pointercancel', finishCoverPress);
     appEl.addEventListener('click', (event) => {
       if (event.button !== 0) return;
+      if (ui.suppressCoverClick) {
+        ui.suppressCoverClick = false;
+        return;
+      }
       if (
         !document.body.classList.contains('is-maximized') &&
         !document.body.classList.contains('is-fullscreen')
@@ -1787,6 +1811,7 @@
     });
     document.addEventListener('contextmenu', (event) => {
       event.preventDefault();
+      finishCoverPress();
       if (window.lyricWindow && typeof window.lyricWindow.showWindowMenu === 'function') {
         window.lyricWindow.showWindowMenu();
       }

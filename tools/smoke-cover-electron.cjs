@@ -41,7 +41,7 @@ async function saved(profile){
   }
   throw Error('expected a saved native setting in the isolated profile');
 }
-test('long-press crop survives restart without changing the paused lyric or player position',{timeout:50000},async t=>{
+test('direct crop survives restart without changing the paused lyric or player position',{timeout:50000},async t=>{
   const profile=fs.mkdtempSync(path.join(os.tmpdir(),'fici-cover-native-'));
   t.after(()=>fs.rmSync(profile,{recursive:true,force:true}));
   const first=await appAt(profile);
@@ -52,7 +52,6 @@ test('long-press crop survives restart without changing the paused lyric or play
     const current=await letters(page), start=await page.evaluate(async()=> (await window.lyricWindow.getInitialState()).player.positionMs);
     await page.mouse.move(bodyPoint.x,bodyPoint.y);
     await page.mouse.down();
-    await page.waitForTimeout(530);
     await page.mouse.move(bodyPoint.x,bodyPoint.y+100,{steps:8});
     await page.mouse.up();
     target=await saved(profile);
