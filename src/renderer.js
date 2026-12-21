@@ -471,12 +471,21 @@
     }
     return tokens;
   }
+  function linerCropCue(){
+    const img=coverImgs[ui.coverIndex];
+    const canCrop=linerActive() && !document.body.classList.contains('no-cover') && img?.naturalWidth && img.naturalWidth!==img.naturalHeight;
+    document.body.dataset.linerCrop=canCrop?'yes':'no';
+    coverStage.title=canCrop && document.body.dataset.linerFace==='a'?'拖动调整封面取景':'';
+  }
   function linerSetFace(reverse){
+    finishCoverPress();
+    ui.suppressCoverClick=false;
     document.body.dataset.linerFace=reverse?'b':'a';
     liner.flip.setAttribute('aria-pressed',String(reverse));
     liner.flip.title=reverse?'翻回 A 面，只改变画面':'翻到 B 面，只改变画面';
     liner.flip.setAttribute('aria-label',liner.flip.title);
     liner.flip.querySelector('.liner-face-label').textContent=reverse?'B 面':'A 面';
+    linerCropCue();
   }
   function updateLiner(){
     if(!linerActive())return;
@@ -1363,7 +1372,8 @@
   function onCoverPointerDown(event) {
     if (event.button !== 0 || event.isPrimary === false) return;
     if (event.pointerType && event.pointerType !== 'mouse') return;
-    if (event.target?.closest?.('.window-drag, .liner-flip')||linerActive()&&document.body.dataset.linerFace==='b') return;
+    if (event.target?.closest?.('.window-drag, .liner-flip')) return;
+    if (linerActive() && (document.body.dataset.linerFace!=='a' || !coverStage.contains(event.target))) return;
     if (ui.coverPress) finishCoverPress();
     ui.suppressCoverClick = false;
     const image = coverImgs[ui.coverIndex];
@@ -1494,6 +1504,7 @@
       ui.coverIndex = nextIndex;
       ui.coverUrl = dataUrl;
       document.body.classList.remove('no-cover');
+      linerCropCue();
       extractPalette(dataUrl, token);
     };
     next.onerror = () => {
@@ -1551,6 +1562,7 @@
     coverImgs.forEach((img) => img.classList.remove('is-visible'));
     resetCoverPan();
     document.body.classList.add('no-cover');
+    linerCropCue();
   }
 
   function rgbToHsl(r, g, b) {
