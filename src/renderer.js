@@ -2,6 +2,7 @@
   'use strict';
 
   const SANS = '"Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif';
+  const SERIF = 'Georgia, "Noto Serif CJK SC", "Songti SC", SimSun, serif';
   const DEFAULT_ACCENT = '#ffd66b';
   const DEFAULT_ACCENT_RGB = '255, 214, 107';
   const MAX_TOKENS = 7;
@@ -15,6 +16,9 @@
   const $ = (id) => document.getElementById(id);
   const appEl = $('app');
   const lyricsLayer = $('lyricsLayer');
+  const liner = Object.fromEntries(['Score','Imprint','Title','Artist','Flip','Footer','Index','Progress','Time']
+    .map(key=>[key.toLowerCase(),$('liner'+key)]));
+  let linerLine='',linerTime='',linerProgress=-1;
   const coverStage = document.querySelector('.cover-stage');
   const coverImgs = [$('coverA'), $('coverB')];
   const measureCanvas = document.createElement('canvas');
@@ -62,6 +66,7 @@
     bootstrapped: false,
     reflowLocked: false,
     lyricLayout: 'center',
+    artworkView: 'classic',
     keepSungHighlight: false,
     windowActive: true,
     ignoreLayoutClickUntil: 0,
@@ -371,9 +376,9 @@
   // ---------------------------------------------------------------------------
   // Layout engine
   // ---------------------------------------------------------------------------
-  function measureToken(text, fontPx, weight) {
+  function measureToken(text, fontPx, weight, font = SANS) {
     try {
-      measureCtx.font = `${weight} ${fontPx}px ${SANS}`;
+      measureCtx.font = `${weight} ${fontPx}px ${font}`;
       return Math.max(1, measureCtx.measureText(text).width * 1.035 + 1.5);
     } catch {
       return Math.max(1, fontPx * Array.from(text).length * 1.05);
@@ -420,6 +425,74 @@
     token.bobDur = 6.5 + rng() * 5.5;
     token.bobDelay = -(rng() * 8);
     return token;
+  }
+
+  function linerActive(){return ui.artworkView==='sleeve';}
+  function linerLayout(tokens,text,seed,message){
+    const b=liner.score.getBoundingClientRect(),rng=mulberry32(hashString(seed+'|liner'));
+    if(!b.width||!b.height)return computeLayout(tokens,{seed,baseScale:1,message,lyricLayout:'center'});
+    let base=clamp(Math.min(b.height*.26,b.width*.185),23,88)*(message?.67:1);
+    const latin=detectLocale(text)==='en';if(latin)base*=1.07;
+    for(const t of tokens){t.rel=t.isHero?1.055:.965;t.weight=t.isHero?700:500;}
+    const widths=tokens.map(t=>measureToken(t.text,base*t.rel,t.weight,SERIF));
+    const gap=Math.max(4,base*(latin?.17:.08)),n=tokens.length;
+    const span=([a,z])=>widths.slice(a,z+1).reduce((v,w)=>v+w,0)+(z-a)*gap;
+    let rows=[[0,n-1]];
+    if(n>1&&span(rows[0])>b.width*.98){
+      rows=chooseSplit(tokens,widths,gap);
+      // A real written breath wins over a merely symmetric line break.
+      let offset=0,breakAt=-1,best=Infinity;
+      const pauses=new Set();
+      for(const char of text){
+        if(/\s/u.test(char)){if(offset)pauses.add(offset);}
+        else{offset++;if(/[，、；：。！？]/u.test(char))pauses.add(offset);}
+      }
+      offset=0;
+      const previous=Math.max(...rows.map(span));
+      for(let i=0;i<n-1;i++){
+        offset+=visibleCountOf(tokens[i].text);
+        if(!pauses.has(offset))continue;
+        const metric=Math.max(span([0,i]),span([i+1,n-1]));
+        if(metric<=previous*1.32&&metric<best){best=metric;breakAt=i;}
+      }
+      if(breakAt>=0)rows=[[0,breakAt],[breakAt+1,n-1]];
+    }
+    const scale=Math.max(.07,Math.min(1,(b.width-12)/Math.max(...rows.map(span)),(b.height-16)/(base*(rows.length===1?1.25:2.65))));
+    for(const [row,[a,z]] of rows.entries()){
+      let x=b.left+5;
+      const y=b.top+b.height*(message?.40:rows.length===1?.51:(row===0?.37:.64));
+      for(let i=a;i<=z;i++){
+        const t=tokens[i],w=widths[i]*scale;
+        t.x=x+w/2;t.y=y;t.fontPx=Math.max(12,base*scale*t.rel);
+        t.baseWidth=w;t.gap=gap*scale;t.rot=0;x+=w+t.gap;
+        decorateToken(t,i,rng);
+        t.dx*=.30;t.dy*=.72;t.spin*=.18;t.bob*=.40;t.wob*=.42;
+      }
+    }
+    return tokens;
+  }
+  function linerSetFace(reverse){
+    document.body.dataset.linerFace=reverse?'b':'a';
+    liner.flip.setAttribute('aria-pressed',String(reverse));
+    liner.flip.title=reverse?'翻回 A 面，只改变画面':'翻到 B 面，只改变画面';
+    liner.flip.setAttribute('aria-label',liner.flip.title);
+    liner.flip.querySelector('.liner-face-label').textContent=reverse?'B 面':'A 面';
+  }
+  function updateLiner(){
+    if(!linerActive())return;
+    const p=ui.player,title=String(p?.title||'').trim()||'等待唱片',artist=String(p?.artist||'').trim();
+    if(liner.title.textContent!==title)liner.title.textContent=title;
+    if(liner.artist.textContent!==artist)liner.artist.textContent=artist;
+    const cue=ui.mode==='ready'&&ui.lineIndex>=0?pad2(ui.lineIndex+1)+' / '+pad2(ui.lines.length):'— / —';
+    if(cue!==linerLine){linerLine=cue;liner.index.textContent=cue;}
+    const pos=Math.max(0,playerPosition()),duration=Number(p?.durationMs)||0;
+    const progress=duration>0?clamp(pos/duration,0,1):0;
+    if(Math.abs(progress-linerProgress)>.001||progress===0&&linerProgress!==0||progress===1&&linerProgress!==1){
+      linerProgress=progress;liner.progress.style.transform='scaleX('+progress.toFixed(4)+')';
+    }
+    const stamp=ms=>Math.floor(ms/60000)+':'+pad2(Math.floor(ms/1000)%60);
+    const time=duration>0?stamp(Math.min(pos,duration))+' / '+stamp(duration):'—:—';
+    if(time!==linerTime){linerTime=time;liner.time.textContent=time;}
   }
 
   function edgeSlotIds(count, rng) {
@@ -813,14 +886,12 @@
     }
     const rng = mulberry32(hashString(`${line.text}|roles|${line.start}`) >>> 0);
     assignRoles(prepared.tokens, rng);
-    const laidOut = computeLayout(prepared.tokens, {
-      seed: `${line.text}|${line.start}`,
-      baseScale: 1,
-      message: false,
-      lyricLayout: ui.lyricLayout,
+    const seed=line.text+'|'+line.start;
+    const laidOut=linerActive()?linerLayout(prepared.tokens,line.text,seed,false):computeLayout(prepared.tokens,{
+      seed,baseScale:1,message:false,lyricLayout:ui.lyricLayout,
     });
     let container = lyricsLayer;
-    if (needsReadableCaption(laidOut)) {
+    if (needsReadableCaption(laidOut)||linerActive()&&laidOut.some(t=>t.fontPx<15)) {
       ui.caption = document.createElement('div');
       ui.caption.className = 'compact-lyric';
       lyricsLayer.appendChild(ui.caption);
@@ -855,10 +926,9 @@
     if (prepared.tokens.length) {
       const rng = mulberry32(hashString(`message|${primary}`) >>> 0);
       assignRoles(prepared.tokens, rng);
-      const laidOut = computeLayout(prepared.tokens, {
-        seed: `message|${primary}`,
-        baseScale: 0.95,
-        message: true,
+      const seed='message|'+primary;
+      const laidOut=linerActive()?linerLayout(prepared.tokens,primary,seed,true):computeLayout(prepared.tokens,{
+        seed,baseScale:.95,message:true,
       });
       for (const token of laidOut) {
         const built = makeTokenElement(token, instant);
@@ -1293,7 +1363,7 @@
   function onCoverPointerDown(event) {
     if (event.button !== 0 || event.isPrimary === false) return;
     if (event.pointerType && event.pointerType !== 'mouse') return;
-    if (event.target?.closest?.('.window-drag')) return;
+    if (event.target?.closest?.('.window-drag, .liner-flip')||linerActive()&&document.body.dataset.linerFace==='b') return;
     if (ui.coverPress) finishCoverPress();
     ui.suppressCoverClick = false;
     const image = coverImgs[ui.coverIndex];
@@ -1628,6 +1698,7 @@
     // Each frame projects from the latest anchor. The first frame after a
     // pause, background scheduling or seek must not replay the previous delta.
     if (ui.playing && ui.mode === 'ready') syncLyricsToPosition();
+    updateLiner();
     requestAnimationFrame(frame);
   }
 
@@ -1672,6 +1743,13 @@
 
   function applySettings(settings) {
     if (!settings) return;
+    if((settings.artworkView==='classic'||settings.artworkView==='sleeve')&&settings.artworkView!==ui.artworkView){
+      cancelCoverPress();ui.artworkView=settings.artworkView;
+      document.body.dataset.artworkView=ui.artworkView;
+      for(const node of [liner.score,liner.imprint,liner.footer])node.hidden=!linerActive();
+      if(linerActive()){linerSetFace(false);updateLiner();}
+      if(readyFonts&&ui.mode!=='boot')reflow(true);
+    }
     if (typeof settings.keepSungHighlight === 'boolean' && settings.keepSungHighlight !== ui.keepSungHighlight) {
       ui.keepSungHighlight = settings.keepSungHighlight;
       if (ui.mode === 'ready') updateKaraoke(lyricPosition());
@@ -1796,7 +1874,11 @@
         }
       }
     });
+    liner.flip.addEventListener('click',event=>{
+      event.stopPropagation();linerSetFace(document.body.dataset.linerFace!=='b');
+    });
     appEl.addEventListener('pointerdown', onCoverPointerDown);
+
     appEl.addEventListener('lostpointercapture', finishCoverPress);
     window.addEventListener('pointermove', onCoverPointerMove, { passive: false });
     window.addEventListener('pointerup', finishCoverPress);

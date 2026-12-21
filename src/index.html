@@ -16,6 +16,16 @@
         <img class="cover-img" id="coverA" alt="" draggable="false" />
         <img class="cover-img" id="coverB" alt="" draggable="false" />
       </div>
+      <div class="liner-score" id="linerScore" hidden aria-hidden="true"></div>
+      <aside id="linerImprint" class="liner-imprint" hidden>
+        <div class="liner-kicker">浮词 <span>LINER NOTES</span></div>
+        <div class="liner-title" id="linerTitle"></div>
+        <div class="liner-artist" id="linerArtist"></div>
+        <button class="liner-flip" id="linerFlip" type="button" aria-pressed="false"><span class="liner-face-label">A 面</span> <span aria-hidden="true">↻</span></button>
+      </aside>
+      <footer class="liner-footer" id="linerFooter" hidden aria-hidden="true">
+        <span id="linerIndex"></span><span class="liner-groove"><span id="linerProgress"></span></span><span id="linerTime"></span>
+      </footer>
       <div class="window-drag" aria-hidden="true"></div>
       <section class="lyrics-layer" id="lyricsLayer" aria-live="polite" aria-atomic="true"></section>
     </main>

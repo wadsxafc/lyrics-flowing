@@ -76,6 +76,7 @@ let windowState = {
   autoUpdate: true, lastUpdateCheck: 0,
   backdrop: 'soft',
   lyricLayout: 'center',
+  artworkView: 'classic',
   keepSungHighlight: false,
   coverPans: {},
 };
@@ -295,6 +296,7 @@ function loadWindowState() {
       windowState.lyricLayout = LYRIC_LAYOUT_PRESETS.has(parsed.lyricLayout)
         ? parsed.lyricLayout
         : 'center';
+      windowState.artworkView = parsed.artworkView === 'sleeve' ? 'sleeve' : 'classic';
       windowState.keepSungHighlight = parsed.keepSungHighlight === true;
       windowState.coverPans = coverPositions.normalizeCoverPositions(parsed.coverPans);
     }
@@ -851,6 +853,7 @@ function settingsPayload() {
   return {
     backdrop: windowState.backdrop,
     lyricLayout: windowState.lyricLayout,
+    artworkView: windowState.artworkView,
     keepSungHighlight: windowState.keepSungHighlight,
   };
 }
@@ -867,6 +870,13 @@ function setLyricLayout(layout) {
   if (!LYRIC_LAYOUT_PRESETS.has(layout)) return;
   if (windowState.lyricLayout === layout) return;
   windowState.lyricLayout = layout;
+  saveWindowState();
+  sendToRenderer('settings:state', settingsPayload());
+}
+
+function setArtworkView(view) {
+  if ((view !== 'classic' && view !== 'sleeve') || windowState.artworkView === view) return;
+  windowState.artworkView = view;
   saveWindowState();
   sendToRenderer('settings:state', settingsPayload());
 }
@@ -924,13 +934,21 @@ function buildWindowMenu() {
     { label:'窗口置顶', type:'checkbox', checked:!!windowState.alwaysOnTop,
       click:(item) => setAlwaysOnTop(item.checked) },
     {
+      label: '呈现方式',
+      submenu: [['浮词原貌','classic'],['唱片内页','sleeve']].map(([label,view])=>({
+        label,type:'radio',checked:windowState.artworkView===view,click:()=>setArtworkView(view),
+      })),
+    },
+    {
       label: '封面清晰度',
+      enabled: windowState.artworkView === 'classic',
       submenu: [['清晰','sharp'],['柔和','soft'],['朦胧','hazy']].map(([label, level]) => ({
         label, type:'radio', checked:windowState.backdrop === level, click:() => setBackdrop(level),
       })),
     },
     {
       label: '歌词布局',
+      enabled: windowState.artworkView === 'classic',
       submenu: [['集中','center'],['四周','edge']].map(([label, layout]) => ({
         label, type:'radio', checked:windowState.lyricLayout === layout, click:() => setLyricLayout(layout),
       })),
@@ -1032,6 +1050,7 @@ app.whenReady().then(() => {
   if (args.layout && LYRIC_LAYOUT_PRESETS.has(String(args.layout))) {
     windowState.lyricLayout = String(args.layout);
   }
+  if (args.edition === 'sleeve' || args.edition === 'classic') windowState.artworkView = args.edition;
   createService();
   createWindow();
   try {
